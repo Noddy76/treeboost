@@ -52,11 +52,6 @@ func validateQuantileParams(lossFunction string, quantile float64) {
 	}
 }
 
-// isPinballLoss returns true if lossFunction is LossPinball.
-func isPinballLoss(lossFunction string) bool {
-	return lossFunction == LossPinball
-}
-
 // WeightedQuantile computes the weighted q-quantile of values with corresponding sample weights.
 // If weights is nil or empty, all weights default to 1.0 (uniform weighting).
 // Target quantile q is clamped to [0.0, 1.0]. If q is NaN, it returns 0.0.

@@ -347,11 +347,6 @@ func trainSymmetricTreeColumnar(ws *TrainWorkspace, data ColumnarDataset, depth 
 	return buildSymmetricTree(&ctx, depth)
 }
 
-func trainSymmetricTree(ws *TrainWorkspace, X []FeatureVector, Y []float64, W []float64, depth int, lambda float64, maxLeaf float64) []Node {
-	data := ToColumnar(X, Y, W)
-	return trainSymmetricTreeColumnar(ws, data, depth, lambda, maxLeaf, "", 0.0, nil)
-}
-
 // TrainSymmetricGBDTColumnar fits a CatBoost-style GBDT on ColumnarDataset without per-iteration conversions.
 func TrainSymmetricGBDTColumnar(data ColumnarDataset, params CatBoostParams) ([]Tree, float64) {
 	return trainBoostedTreesColumnar(data, boostedLoopConfig{

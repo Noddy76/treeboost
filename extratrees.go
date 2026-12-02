@@ -267,25 +267,6 @@ func buildExtraTreeNodes(ctx *extraTreeContext, start, end, depth int) int {
 	return currIdx
 }
 
-func trainExtraTree(ws *TrainWorkspace, rng *rand.Rand, X []FeatureVector, Y []float64, W []float64, indices []int, depth int, maxDepth int, minSamplesLeaf int, maxFeatures float64, maxLeaf float64) []Node {
-	data := ToColumnar(X, Y, W)
-	sampleIdxs := make([]int, len(indices))
-	copy(sampleIdxs, indices)
-	ctx := extraTreeContext{
-		ws:             ws,
-		rng:            rng,
-		data:           data,
-		sampleIdxs:     sampleIdxs,
-		maxDepth:       maxDepth,
-		minSamplesLeaf: minSamplesLeaf,
-		maxFeatures:    maxFeatures,
-		maxLeaf:        maxLeaf,
-		nodes:          make([]Node, 0, 64),
-	}
-	buildExtraTreeNodes(&ctx, 0, len(indices), depth)
-	return ctx.nodes
-}
-
 // TrainExtraTreesColumnar fits an ExtraTrees regression ensemble on ColumnarDataset without per-iteration conversions.
 func TrainExtraTreesColumnar(data ColumnarDataset, params ExtraTreesParams) []Tree {
 	var trees []Tree
@@ -301,7 +282,7 @@ func TrainExtraTreesColumnar(data ColumnarDataset, params ExtraTreesParams) []Tr
 	ws := acquireWorkspace(data.NumSamples, data.NumFeatures)
 	defer releaseWorkspace(ws)
 
-	sampleIdxs := make([]int, data.NumSamples)
+	sampleIdxs := ws.SampleIdxs[:data.NumSamples]
 	minSamplesLeaf := params.MinSamplesLeaf
 	if minSamplesLeaf < 1 {
 		minSamplesLeaf = 1

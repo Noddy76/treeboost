@@ -773,7 +773,8 @@ func TestSymmetricTree_EarlyTerminationLeafFit(t *testing.T) {
 	defer releaseWorkspace(ws)
 
 	// Symmetric tree with depth 3 on constant features should fit leaf 0 to mean (20.0)
-	nodes := trainSymmetricTree(ws, X, Y, nil, 3, 0.0, 1e4)
+	data := ToColumnar(X, Y, nil)
+	nodes := trainSymmetricTreeColumnar(ws, data, 3, 0.0, 1e4, "", 0.0, nil)
 	if len(nodes) == 0 {
 		t.Fatalf("expected non-empty nodes")
 	}
@@ -783,7 +784,7 @@ func TestSymmetricTree_EarlyTerminationLeafFit(t *testing.T) {
 	}
 
 	// Also verify quantile mode on early-terminated tree
-	nodesQ := trainSymmetricTreeColumnar(ws, ToColumnar(X, Y, nil), 3, 0.0, 1e4, LossPinball, 0.5, []float64{10.0, 20.0, 30.0})
+	nodesQ := trainSymmetricTreeColumnar(ws, data, 3, 0.0, 1e4, LossPinball, 0.5, []float64{10.0, 20.0, 30.0})
 	predQ := EvaluateTree(nodesQ, X[0])
 	if math.Abs(predQ-20.0) > 1e-6 {
 		t.Fatalf("expected quantile prediction 20.0 for early-terminated symmetric tree, got %v", predQ)
@@ -799,22 +800,37 @@ func TestInternalTreeBuilders_NilWeights(t *testing.T) {
 	ws := acquireWorkspace(2, 2)
 	defer releaseWorkspace(ws)
 
-	// Direct trainSymmetricTree with nil weights
-	nodesSym := trainSymmetricTree(ws, X, Y, nil, 2, 0.0, 1e4)
+	data := ToColumnar(X, Y, nil)
+
+	// Direct trainSymmetricTreeColumnar with nil weights (converted via ToColumnar)
+	nodesSym := trainSymmetricTreeColumnar(ws, data, 2, 0.0, 1e4, "", 0.0, nil)
 	if len(nodesSym) == 0 {
 		t.Fatalf("expected non-empty symmetric tree nodes")
 	}
 
-	// Direct trainLeafwiseTree with nil weights
-	nodesLgb := trainLeafwiseTree(ws, X, Y, nil, 2, 4, 1, 0.0, 1e4)
+	// Direct trainLeafwiseTreeColumnar with nil weights (converted via ToColumnar)
+	nodesLgb := trainLeafwiseTreeColumnar(ws, data, 2, 4, 1, 0.0, 1e4, "", 0.0, nil)
 	if len(nodesLgb) == 0 {
 		t.Fatalf("expected non-empty leafwise tree nodes")
 	}
 
-	// Direct trainExtraTree with nil weights
+	// Direct buildExtraTreeNodes with nil weights on ColumnarDataset
 	rng := rand.New(rand.NewSource(42))
-	nodesEt := trainExtraTree(ws, rng, X, Y, nil, []int{0, 1}, 0, 4, 1, 1.0, 1e4)
-	if len(nodesEt) == 0 {
+	etData := data
+	etData.Weights = nil
+	etCtx := extraTreeContext{
+		ws:             ws,
+		rng:            rng,
+		data:           etData,
+		sampleIdxs:     []int{0, 1},
+		maxDepth:       4,
+		minSamplesLeaf: 1,
+		maxFeatures:    1.0,
+		maxLeaf:        1e4,
+		nodes:          make([]Node, 0, 64),
+	}
+	buildExtraTreeNodes(&etCtx, 0, 2, 0)
+	if len(etCtx.nodes) == 0 {
 		t.Fatalf("expected non-empty extratrees nodes")
 	}
 }
