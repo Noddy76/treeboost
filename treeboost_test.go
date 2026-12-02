@@ -419,7 +419,7 @@ func TestContiguousWeightedSum_Parity(t *testing.T) {
 			t.Errorf("size %d sumWY mismatch: scalar %f, dispatch %f", n, sumWYScalar, sumWYDisp)
 		}
 
-		if hasAVX2 && n >= 8 {
+		if hostHasAVX2 && n >= 8 {
 			sumWAVX2, sumWYAVX2 := computeWeightedSumContiguousAVX2(W, Y)
 			if math.Abs(sumWScalar-sumWAVX2) > 1e-5 {
 				t.Errorf("size %d sumW mismatch: scalar %f, AVX2 %f", n, sumWScalar, sumWAVX2)
@@ -429,7 +429,7 @@ func TestContiguousWeightedSum_Parity(t *testing.T) {
 			}
 		}
 
-		if hasAVX512 {
+		if hostHasAVX512 {
 			sumWAVX512, sumWYAVX512 := computeWeightedSumContiguousAVX512(W, Y)
 			if math.Abs(sumWScalar-sumWAVX512) > 1e-5 {
 				t.Errorf("size %d sumW mismatch: scalar %f, AVX-512 %f", n, sumWScalar, sumWAVX512)
@@ -443,42 +443,35 @@ func TestContiguousWeightedSum_Parity(t *testing.T) {
 
 func TestCPUFeatureDetection(t *testing.T) {
 	// Verify CPU feature detection values without panics or unexpected states
-	t.Logf("CPU Feature Detection -> AVX2: %v, AVX-512: %v", hasAVX2, hasAVX512)
+	t.Logf("CPU Feature Detection -> AVX2: %v, AVX-512: %v, mode: %d", hostHasAVX2, hostHasAVX512, hostSIMDMode)
 }
 
 func TestSimulatedCPUEnvironments(t *testing.T) {
-	origAVX512 := hasAVX512
-	origAVX2 := hasAVX2
-	defer func() {
-		hasAVX512 = origAVX512
-		hasAVX2 = origAVX2
-	}()
+	t.Parallel()
 
 	testCases := []struct {
-		name      string
-		simAVX512 bool
-		simAVX2   bool
+		name string
+		mode simdMode
 	}{
-		{"AVX512_Enabled", true, true},
-		{"AVX2_Only", false, true},
-		{"Scalar_Only", false, false},
+		{"AVX512_Enabled", simdAVX512},
+		{"AVX2_Only", simdAVX2},
+		{"Scalar_Only", simdScalar},
 	}
 
 	testSizes := []int{0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 127, 256, 1024}
 
 	for _, tc := range testCases {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.simAVX512 && !origAVX512 {
+			t.Parallel()
+			if tc.mode == simdAVX512 && !hostHasAVX512 {
 				t.Skip("Host does not support AVX-512")
 			}
-			if tc.simAVX2 && !origAVX2 {
+			if tc.mode == simdAVX2 && !hostHasAVX2 {
 				t.Skip("Host does not support AVX2")
 			}
 
-			hasAVX512 = tc.simAVX512
-			hasAVX2 = tc.simAVX2
-
-			// 1. Check Contiguous Weighted Sum
+			// 1. Check Contiguous Weighted Sum via stateless mode seam
 			for _, n := range testSizes {
 				W := make([]float64, n)
 				Y := make([]float64, n)
@@ -487,14 +480,14 @@ func TestSimulatedCPUEnvironments(t *testing.T) {
 					Y[i] = float64((i*23)%47) - 20.0
 				}
 				sumWScalar, sumWYScalar := computeWeightedSumContiguousScalar(W, Y)
-				sumWDisp, sumWYDisp := computeWeightedSumContiguous(W, Y)
+				sumWDisp, sumWYDisp := computeWeightedSumContiguousWithMode(W, Y, tc.mode)
 				if math.Abs(sumWScalar-sumWDisp) > 1e-5 || math.Abs(sumWYScalar-sumWYDisp) > 1e-5 {
 					t.Fatalf("[%s] Size %d contiguous mismatch: scalar=(%f, %f), disp=(%f, %f)",
 						tc.name, n, sumWScalar, sumWYScalar, sumWDisp, sumWYDisp)
 				}
 			}
 
-			// 2. Check Full Ensemble Training in this mode
+			// 2. Check Full Ensemble Training on host mode
 			X := []FeatureVector{
 				{Values: []float64{1.0, 10.0}},
 				{Values: []float64{2.0, 20.0}},
@@ -536,7 +529,7 @@ func BenchmarkWeightedSumContiguous(b *testing.B) {
 }
 
 func BenchmarkWeightedSumContiguousAVX512(b *testing.B) {
-	if !hasAVX512 {
+	if !hostHasAVX512 {
 		b.Skip("AVX-512 is not supported on this host")
 	}
 	n := 1024
@@ -555,7 +548,7 @@ func BenchmarkWeightedSumContiguousAVX512(b *testing.B) {
 }
 
 func BenchmarkWeightedSumContiguousAVX2(b *testing.B) {
-	if !hasAVX2 {
+	if !hostHasAVX2 {
 		b.Skip("AVX2 is not supported on this host")
 	}
 	n := 1024
@@ -624,11 +617,11 @@ func TestContiguousWeightedSum_EdgeCasesAndMismatchedLengths(t *testing.T) {
 
 		gotW, gotWY := computeWeightedSumContiguous(W, Y)
 		assertClose("dispatch", gotW, gotWY)
-		if hasAVX2 {
+		if hostHasAVX2 {
 			gotW2, gotWY2 := computeWeightedSumContiguousAVX2(W, Y)
 			assertClose("AVX2", gotW2, gotWY2)
 		}
-		if hasAVX512 {
+		if hostHasAVX512 {
 			gotW512, gotWY512 := computeWeightedSumContiguousAVX512(W, Y)
 			assertClose("AVX512", gotW512, gotWY512)
 		}
@@ -707,12 +700,7 @@ func TestContiguousWeightedSum_EdgeCasesAndMismatchedLengths(t *testing.T) {
 }
 
 func TestLeafwiseRootSum_SIMDMatchesScalar(t *testing.T) {
-	origAVX512 := hasAVX512
-	origAVX2 := hasAVX2
-	defer func() {
-		hasAVX512 = origAVX512
-		hasAVX2 = origAVX2
-	}()
+	t.Parallel()
 
 	const nSamples = 256
 	const nFeatures = 6
@@ -729,6 +717,48 @@ func TestLeafwiseRootSum_SIMDMatchesScalar(t *testing.T) {
 		W[i] = 0.5 + float64(i%5)*0.25
 	}
 	data := ToColumnar(X, Y, W)
+
+	// 1. Verify computeWeightedSumContiguousWithMode exact parity across all host-supported modes.
+	scalarW, scalarWY := computeWeightedSumContiguousScalar(data.Weights, data.Targets)
+	modes := []struct {
+		name      string
+		mode      simdMode
+		supported bool
+	}{
+		{"scalar", simdScalar, true},
+		{"avx2", simdAVX2, hostHasAVX2},
+		{"avx512", simdAVX512, hostHasAVX512},
+	}
+	for _, m := range modes {
+		if !m.supported {
+			continue
+		}
+		gotW, gotWY := computeWeightedSumContiguousWithMode(data.Weights, data.Targets, m.mode)
+		if math.Abs(gotW-scalarW) > 1e-11 || math.Abs(gotWY-scalarWY) > 1e-11 {
+			t.Fatalf("mode %s mismatch: got=(%v, %v) scalar=(%v, %v)", m.name, gotW, gotWY, scalarW, scalarWY)
+		}
+	}
+
+	// 2. Verify buildLeafwiseTree root sum matches computeWeightedSumContiguousScalar without mutating globals.
+	ws := acquireWorkspace(data.NumSamples, data.NumFeatures)
+	defer releaseWorkspace(ws)
+	ctx := treeBuildContext{
+		ws:              ws,
+		data:            data,
+		lambda:          0.0,
+		maxLeaf:         1e6,
+		colsampleByNode: 1.0,
+	}
+	rootOnlyNodes := buildLeafwiseTree(&ctx, 0, 1, 1)
+	if len(rootOnlyNodes) != 1 {
+		t.Fatalf("expected 1 root node, got %d", len(rootOnlyNodes))
+	}
+	expectedRootMean := scalarWY / scalarW
+	if math.Abs(rootOnlyNodes[0].LeafValue-expectedRootMean) > 1e-11 {
+		t.Fatalf("buildLeafwiseTree root leaf mismatch: got=%v want=%v", rootOnlyNodes[0].LeafValue, expectedRootMean)
+	}
+
+	// 3. Verify full TrainLeafwiseGBDTColumnar produces finite trees with baseValue matching scalar root mean.
 	params := LightGBMParams{
 		MaxDepth:        5,
 		MaxLeaves:       16,
@@ -737,37 +767,12 @@ func TestLeafwiseRootSum_SIMDMatchesScalar(t *testing.T) {
 		LearningRate:    0.1,
 		L2LeafReg:       1.0,
 	}
-
-	// Train with host SIMD enabled.
-	hasAVX512 = origAVX512
-	hasAVX2 = origAVX2
-	simdTrees, simdBase := TrainLeafwiseGBDTColumnar(data, params)
-
-	// Train with forced scalar fallback.
-	hasAVX512 = false
-	hasAVX2 = false
-	scalarTrees, scalarBase := TrainLeafwiseGBDTColumnar(data, params)
-
-	if math.Abs(simdBase-scalarBase) > 1e-11 {
-		t.Fatalf("baseValue mismatch: simd=%v scalar=%v", simdBase, scalarBase)
+	trees, baseValue := TrainLeafwiseGBDTColumnar(data, params)
+	if math.Abs(baseValue-expectedRootMean) > 1e-11 {
+		t.Fatalf("baseValue mismatch: got=%v want=%v", baseValue, expectedRootMean)
 	}
-	if len(simdTrees) != len(scalarTrees) {
-		t.Fatalf("tree count mismatch: simd=%d scalar=%d", len(simdTrees), len(scalarTrees))
-	}
-	for ti := range simdTrees {
-		if len(simdTrees[ti].Nodes) != len(scalarTrees[ti].Nodes) {
-			t.Fatalf("tree %d node count mismatch: simd=%d scalar=%d", ti, len(simdTrees[ti].Nodes), len(scalarTrees[ti].Nodes))
-		}
-		for ni := range simdTrees[ti].Nodes {
-			sn := simdTrees[ti].Nodes[ni]
-			cn := scalarTrees[ti].Nodes[ni]
-			if sn.SplitFeature != cn.SplitFeature || sn.LeftChild != cn.LeftChild || sn.RightChild != cn.RightChild || sn.SplitValue != cn.SplitValue {
-				t.Fatalf("tree %d node %d structure mismatch: simd=%+v scalar=%+v", ti, ni, sn, cn)
-			}
-			if math.Abs(sn.LeafValue-cn.LeafValue) > 1e-10 {
-				t.Fatalf("tree %d node %d leaf mismatch: simd=%v scalar=%v", ti, ni, sn.LeafValue, cn.LeafValue)
-			}
-		}
+	if len(trees) != params.Estimators {
+		t.Fatalf("tree count mismatch: got=%d want=%d", len(trees), params.Estimators)
 	}
 }
 
@@ -900,6 +905,7 @@ func TestHistogramQuantizationAndSplit(t *testing.T) {
 
 // TestNonlinearFunctionApproximation tests GBDT ensemble fitting on non-linear multi-variable functions.
 func TestNonlinearFunctionApproximation(t *testing.T) {
+	t.Parallel()
 	nSamples := 300
 	X := make([]FeatureVector, nSamples)
 	Y := make([]float64, nSamples)

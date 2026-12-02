@@ -22,6 +22,7 @@ import (
 )
 
 func TestChronologicalCV(t *testing.T) {
+	t.Parallel()
 	nSamples := 120
 	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
@@ -156,6 +157,7 @@ func TestChronologicalCV_EdgeCases(t *testing.T) {
 }
 
 func TestChronologicalCVWithOptions_MaxLeadHours(t *testing.T) {
+	t.Parallel()
 	// Create a chronological dataset spanning 20 days with hourly intervals: 20 * 24 = 480 samples.
 	const days = 20
 	const hoursPerDay = 24
@@ -230,6 +232,7 @@ func TestChronologicalCVWithOptions_MaxLeadHours(t *testing.T) {
 }
 
 func TestChronologicalCVWithOptions_InferenceOverrides(t *testing.T) {
+	t.Parallel()
 	const nSamples = 200
 	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
@@ -299,6 +302,7 @@ func TestChronologicalCVWithOptions_InferenceOverrides(t *testing.T) {
 }
 
 func TestChronologicalCVWithOptions_CustomHorizonBins(t *testing.T) {
+	t.Parallel()
 	const nSamples = 120
 	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
@@ -349,6 +353,7 @@ func TestChronologicalCVWithOptions_CustomHorizonBins(t *testing.T) {
 }
 
 func TestChronologicalCVWithOptions_SampleWeightsConfig(t *testing.T) {
+	t.Parallel()
 	const nSamples = 120
 	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
@@ -401,6 +406,7 @@ func TestChronologicalCVWithOptions_SampleWeightsConfig(t *testing.T) {
 // It verifies that out-of-fold validation metrics remain bounded (ValidationMAE < 200, ValidationRMSE < 200)
 // and never produce astronomical errors (~1e16), and all leaf values remain strictly bounded.
 func TestChronologicalCV_DivergenceProtection_IssueFixScenario(t *testing.T) {
+	t.Parallel()
 	const nSamples = 600
 	const nFeatures = 12
 	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -516,6 +522,7 @@ func TestChronologicalCV_FailFastOnInvalidPrediction(t *testing.T) {
 // TestChronologicalCV_FractionalWeights verifies chronological CV on datasets where sample weights
 // are sub-unit (summing to << 1.0 across folds) to ensure bounded metrics without numerical distortion.
 func TestChronologicalCV_FractionalWeights(t *testing.T) {
+	t.Parallel()
 	const nSamples = 120
 	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
@@ -618,6 +625,7 @@ func FuzzChronologicalCVWithOptions(f *testing.F) {
 }
 
 func TestChronologicalCVWithOptions_InvalidConfigsReturnErrorWithoutPanic(t *testing.T) {
+	t.Parallel()
 	const n = 30
 	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	X := make([]FeatureVector, n)

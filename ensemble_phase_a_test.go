@@ -84,6 +84,7 @@ func bruteForceLevelSplit(data ColumnarDataset, f, levelStart, levelEnd int, ran
 }
 
 func TestSymmetricLevelHistogram_MatchesBruteForcePerNode(t *testing.T) {
+	t.Parallel()
 	X, Y, W := phaseAData(600, 6, 7)
 	data := ToColumnar(X, Y, W)
 
@@ -214,6 +215,7 @@ func modelsEqual(a, b *Model) bool {
 }
 
 func TestTrainEnsembleColumnar_MatchesLegacyEntryPoint(t *testing.T) {
+	t.Parallel()
 	X, Y, W := phaseAData(400, 8, 5)
 	cfg := DefaultEnsembleConfig()
 	cfg.CatBoost.Iterations = 8
@@ -308,6 +310,7 @@ func TestTrainEnsembleColumnar_EmptyDataset(t *testing.T) {
 }
 
 func TestTrainQuantileEnsembleColumnar_SharedDatasetConcurrent(t *testing.T) {
+	t.Parallel()
 	X, Y, W := phaseAData(500, 10, 13)
 	shared := ToColumnar(X, Y, W)
 	cfg := DefaultEnsembleConfig()

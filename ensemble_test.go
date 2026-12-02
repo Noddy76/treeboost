@@ -26,6 +26,7 @@ import (
 )
 
 func TestLightGBM_L2LeafReg_DivergencePrevention(t *testing.T) {
+	t.Parallel()
 	// Construct a synthetic dataset (N = 500) with extreme outlier weights on negative plunges
 	const nSamples = 500
 	const nFeatures = 5
@@ -109,6 +110,7 @@ func TestLightGBM_L2LeafReg_DivergencePrevention(t *testing.T) {
 }
 
 func TestLightGBM_BackwardCompatibility_L2LeafRegZero(t *testing.T) {
+	t.Parallel()
 	// Verify that setting L2LeafReg: 0.0 runs without error and without div-by-zero
 	X := []FeatureVector{
 		{Values: []float64{1.0, 2.0}},
@@ -138,6 +140,7 @@ func TestLightGBM_BackwardCompatibility_L2LeafRegZero(t *testing.T) {
 }
 
 func TestLightGBM_DiscreteFeatures_NoDivergence(t *testing.T) {
+	t.Parallel()
 	const nTrain = 200
 	const nHoldout = 50
 	const nTotal = nTrain + nHoldout
@@ -220,6 +223,7 @@ func TestLightGBM_DiscreteFeatures_NoDivergence(t *testing.T) {
 }
 
 func TestExtraTrees_DenominatorRegularization_NearDegenerateWeights(t *testing.T) {
+	t.Parallel()
 	// Verify that ExtraTrees with weights on the order of 1e-9 do not explode to 10^9
 	nSamples := 50
 	X := make([]FeatureVector, nSamples)
@@ -367,6 +371,7 @@ func TestEnsemble_ConfigurableMaxLeafValue(t *testing.T) {
 }
 
 func TestExtraTrees_DenominatorRegularization_Continuity(t *testing.T) {
+	t.Parallel()
 	// Verify that weights around 1.0 (e.g. 0.999 vs 1.001) behave continuously without step jumps
 	nSamples := 40
 	X := make([]FeatureVector, nSamples)
@@ -608,6 +613,7 @@ func FuzzTrainEnsembleWithWeights(f *testing.F) {
 }
 
 func TestEnsemble_ColsampleFeatureSelection(t *testing.T) {
+	t.Parallel()
 	// 1. Parameter validation: non-finite or out-of-bounds colsample must panic immediately
 	invalidColsamples := []float64{-0.1, -1.0, 1.5, math.NaN(), math.Inf(1), math.Inf(-1)}
 	for _, val := range invalidColsamples {
@@ -656,6 +662,7 @@ func TestEnsemble_ColsampleFeatureSelection(t *testing.T) {
 }
 
 func TestEnsemble_EarlyStopping(t *testing.T) {
+	t.Parallel()
 	// Negative patience must panic
 	assertPanics(t, "EarlyStoppingPatience=-5", func() {
 		cfg := DefaultEnsembleConfig()
@@ -726,6 +733,7 @@ func TestEnsemble_EarlyStopping(t *testing.T) {
 }
 
 func TestEnsemble_IntraTreeParallelism(t *testing.T) {
+	t.Parallel()
 	// Construct dataset with N >= minSamplesForIntraTreeParallel (4096) and >= 8 features
 	// to genuinely engage the intra-tree parallel worker fan-out.
 	rng := rand.New(rand.NewSource(123))
@@ -862,6 +870,7 @@ func TestLeafwiseSplitCandidateResult_CacheLayout(t *testing.T) {
 }
 
 func TestLeafwiseGBDT_TerminalLeafMatchesRoutedSamples(t *testing.T) {
+	t.Parallel()
 	routeToLeaf := func(nodes []Node, data ColumnarDataset, sampleIdx int) int {
 		curr := 0
 		for steps := 0; steps < len(nodes); steps++ {
@@ -1113,6 +1122,7 @@ func TestLeafwiseGBDT_TerminalLeafMatchesRoutedSamples(t *testing.T) {
 }
 
 func TestEarlyStopping_AllWorseningTruncatesToZero(t *testing.T) {
+	t.Parallel()
 	const n = 20
 	trainX := make([]FeatureVector, n)
 	trainY := make([]float64, n)
@@ -1233,6 +1243,7 @@ func TestEarlyStopping_AllWorseningTruncatesToZero(t *testing.T) {
 }
 
 func TestEarlyStopping_NonExhaustedPatienceTruncatesAtBestIter(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(101))
 	const nTrain = 80
 	const nVal = 60
@@ -1412,6 +1423,7 @@ func TestEarlyStopping_NonExhaustedPatienceTruncatesAtBestIter(t *testing.T) {
 }
 
 func TestTrainEnsembleColumnar_WeightNormalizationAndValidation(t *testing.T) {
+	t.Parallel()
 	const n = 40
 	X := make([]FeatureVector, n)
 	YConst := make([]float64, n)
@@ -1674,6 +1686,7 @@ func TestTrainEnsembleColumnar_WeightNormalizationAndValidation(t *testing.T) {
 }
 
 func TestColumnarEntryPoints_UnbinnedParityAndImmutability(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(31))
 	const n = 200
 	const nFeatures = 4
@@ -1814,6 +1827,7 @@ func TestColumnarEntryPoints_InvalidShapesPanic(t *testing.T) {
 }
 
 func TestExtraTrees_NaNAndInfAtFirstSample(t *testing.T) {
+	t.Parallel()
 	// 1. All-NaN decoy column (feature 0) + informative feature 1 whose first 3 samples are NaN, +Inf, -Inf.
 	// With MaxFeatures=0.5 (featuresToTry=1), the all-NaN column must not waste featuresChecked, and
 	// NaN/±Inf at index 0 must not blind minF/maxF.

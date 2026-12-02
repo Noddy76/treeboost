@@ -16,10 +16,29 @@ package treeboost
 
 import "golang.org/x/sys/cpu"
 
-var (
-	hasAVX2   = cpu.X86.HasAVX2 && cpu.X86.HasFMA
-	hasAVX512 = cpu.X86.HasAVX512 && cpu.X86.HasAVX512F && cpu.X86.HasAVX512DQ
+type simdMode uint8
+
+const (
+	simdScalar simdMode = iota
+	simdAVX2
+	simdAVX512
 )
+
+var (
+	hostHasAVX2   = cpu.X86.HasAVX2 && cpu.X86.HasFMA
+	hostHasAVX512 = cpu.X86.HasAVX512 && cpu.X86.HasAVX512F && cpu.X86.HasAVX512DQ
+	hostSIMDMode  = detectHostSIMDMode()
+)
+
+func detectHostSIMDMode() simdMode {
+	if hostHasAVX512 {
+		return simdAVX512
+	}
+	if hostHasAVX2 {
+		return simdAVX2
+	}
+	return simdScalar
+}
 
 func computeWeightedSumContiguousScalar(W []float64, Y []float64) (float64, float64) {
 	n := len(W)
@@ -35,16 +54,27 @@ func computeWeightedSumContiguousScalar(W []float64, Y []float64) (float64, floa
 	return sumW, sumWY
 }
 
-func computeWeightedSumContiguous(W []float64, Y []float64) (float64, float64) {
+func computeWeightedSumContiguousWithMode(W []float64, Y []float64, mode simdMode) (float64, float64) {
 	n := len(W)
 	if len(Y) < n {
 		n = len(Y)
 	}
-	if hasAVX512 && n >= 16 {
-		return computeWeightedSumContiguousAVX512(W, Y)
-	}
-	if hasAVX2 && n >= 8 {
-		return computeWeightedSumContiguousAVX2(W, Y)
+	switch mode {
+	case simdAVX512:
+		if n >= 16 {
+			return computeWeightedSumContiguousAVX512(W, Y)
+		}
+		if hostHasAVX2 && n >= 8 {
+			return computeWeightedSumContiguousAVX2(W, Y)
+		}
+	case simdAVX2:
+		if n >= 8 {
+			return computeWeightedSumContiguousAVX2(W, Y)
+		}
 	}
 	return computeWeightedSumContiguousScalar(W, Y)
+}
+
+func computeWeightedSumContiguous(W []float64, Y []float64) (float64, float64) {
+	return computeWeightedSumContiguousWithMode(W, Y, hostSIMDMode)
 }

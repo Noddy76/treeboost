@@ -488,6 +488,7 @@ func assertPanics(t *testing.T, name string, f func()) {
 }
 
 func TestPinballGBDT_MonotonicityAndCoverage(t *testing.T) {
+	t.Parallel()
 	// Synthetic heteroskedastic, positively skewed log-return data:
 	// x in [0.5, 4.0]
 	// y = sin(x) + (0.2 + 0.5 * x) * (Exp(1) - 1)
@@ -619,6 +620,7 @@ func TestPinballGBDT_MonotonicityAndCoverage(t *testing.T) {
 }
 
 func TestExtraTrees_QuantileMode(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewSource(123))
 	n := 300
 	X := make([]FeatureVector, n)

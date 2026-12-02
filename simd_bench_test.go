@@ -31,7 +31,7 @@ func BenchmarkSizesContiguous(b *testing.B) {
 		}
 
 		b.Run(fmt.Sprintf("Size=%d/AVX512", n), func(b *testing.B) {
-			if !hasAVX512 {
+			if !hostHasAVX512 {
 				b.Skip("no AVX-512")
 			}
 			b.SetBytes(int64(n * 16)) // 2 * float64 = 16 bytes per element
@@ -42,7 +42,7 @@ func BenchmarkSizesContiguous(b *testing.B) {
 		})
 
 		b.Run(fmt.Sprintf("Size=%d/AVX2", n), func(b *testing.B) {
-			if !hasAVX2 {
+			if !hostHasAVX2 {
 				b.Skip("no AVX2")
 			}
 			b.SetBytes(int64(n * 16))
@@ -100,43 +100,7 @@ func BenchmarkGBDTTrainingModes(b *testing.B) {
 		},
 	}
 
-	// Backup feature flags
-	origAVX512 := hasAVX512
-	origAVX2 := hasAVX2
-	defer func() {
-		hasAVX512 = origAVX512
-		hasAVX2 = origAVX2
-	}()
-
-	b.Run("Mode=AVX512", func(b *testing.B) {
-		if !origAVX512 {
-			b.Skip("AVX-512 not supported")
-		}
-		hasAVX512 = true
-		hasAVX2 = true
-		b.ResetTimer()
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			_ = TrainEnsemble(X, Y, config)
-		}
-	})
-
-	b.Run("Mode=AVX2_Only", func(b *testing.B) {
-		if !origAVX2 {
-			b.Skip("AVX2 not supported")
-		}
-		hasAVX512 = false
-		hasAVX2 = true
-		b.ResetTimer()
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			_ = TrainEnsemble(X, Y, config)
-		}
-	})
-
-	b.Run("Mode=Scalar_Only", func(b *testing.B) {
-		hasAVX512 = false
-		hasAVX2 = false
+	b.Run("Mode=Host", func(b *testing.B) {
 		b.ResetTimer()
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
@@ -146,13 +110,6 @@ func BenchmarkGBDTTrainingModes(b *testing.B) {
 }
 
 func BenchmarkDispatchedContiguous(b *testing.B) {
-	origAVX512 := hasAVX512
-	origAVX2 := hasAVX2
-	defer func() {
-		hasAVX512 = origAVX512
-		hasAVX2 = origAVX2
-	}()
-
 	n := 1024
 	W := make([]float64, n)
 	Y := make([]float64, n)
@@ -162,29 +119,26 @@ func BenchmarkDispatchedContiguous(b *testing.B) {
 	}
 
 	modes := []struct {
-		name   string
-		avx512 bool
-		avx2   bool
+		name string
+		mode simdMode
 	}{
-		{"AVX512", true, true},
-		{"AVX2_Only", false, true},
-		{"Scalar_Only", false, false},
+		{"AVX512", simdAVX512},
+		{"AVX2_Only", simdAVX2},
+		{"Scalar_Only", simdScalar},
 	}
 
 	for _, m := range modes {
 		b.Run(m.name, func(b *testing.B) {
-			if m.avx512 && !origAVX512 {
+			if m.mode == simdAVX512 && !hostHasAVX512 {
 				b.Skip("Host does not support AVX-512")
 			}
-			if m.avx2 && !origAVX2 {
+			if m.mode == simdAVX2 && !hostHasAVX2 {
 				b.Skip("Host does not support AVX2")
 			}
-			hasAVX512 = m.avx512
-			hasAVX2 = m.avx2
 			b.SetBytes(int64(n * 16))
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				_, _ = computeWeightedSumContiguous(W, Y)
+				_, _ = computeWeightedSumContiguousWithMode(W, Y, m.mode)
 			}
 		})
 	}
