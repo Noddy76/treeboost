@@ -95,6 +95,9 @@ func ChronologicalCVWithOptions(
 	if opts.LeadTimeFeatureIndex >= 0 && opts.LeadTimeFeatureIndex >= len(X[0].Values) {
 		return HorizonOffsets{}, CVMetrics{}, fmt.Errorf("leadTimeFeatureIndex %d out of bounds (features len %d)", opts.LeadTimeFeatureIndex, len(X[0].Values))
 	}
+	if err := validateEnsembleConfigForFeaturesErr(config, len(X[0].Values)); err != nil {
+		return HorizonOffsets{}, CVMetrics{}, fmt.Errorf("invalid ensemble config: %w", err)
+	}
 
 	maxValidPred := opts.MaxValidPrediction
 	if maxValidPred <= 0.0 || math.IsNaN(maxValidPred) || math.IsInf(maxValidPred, 0) {
@@ -106,10 +109,12 @@ func ChronologicalCVWithOptions(
 		horizonBins = DefaultHorizonBins
 	}
 	numBins := len(horizonBins)
+	horizonResolver := newHorizonBinResolver(horizonBins)
 	binResiduals := make([][]float64, numBins)
 
 	var allValActuals []float64
 	var allValPredictions []float64
+	var fvBuf []float64
 
 	for k := 1; k < opts.NumFolds; k++ {
 		trainEnd := (k * n) / opts.NumFolds
@@ -139,24 +144,29 @@ func ChronologicalCVWithOptions(
 				continue
 			}
 
-			fvVals := make([]float64, len(X[i].Values))
-			copy(fvVals, X[i].Values)
-			if opts.LeadTimeFeatureIndex >= 0 && opts.LeadTimeFeatureIndex < len(fvVals) {
-				fvVals[opts.LeadTimeFeatureIndex] = leadHours / 24.0
+			rowLen := len(X[i].Values)
+			if cap(fvBuf) < rowLen {
+				fvBuf = make([]float64, rowLen)
+			} else {
+				fvBuf = fvBuf[:rowLen]
+			}
+			copy(fvBuf, X[i].Values)
+			if opts.LeadTimeFeatureIndex >= 0 && opts.LeadTimeFeatureIndex < len(fvBuf) {
+				fvBuf[opts.LeadTimeFeatureIndex] = leadHours / 24.0
 			}
 			for fIdx, val := range opts.InferenceOverrides {
-				if fIdx >= 0 && fIdx < len(fvVals) {
-					fvVals[fIdx] = val
+				if fIdx >= 0 && fIdx < len(fvBuf) {
+					fvBuf[fIdx] = val
 				}
 			}
 
-			pred := model.Predict(fvVals)
+			pred := model.Predict(fvBuf)
 			if math.IsNaN(pred) || math.IsInf(pred, 0) || math.Abs(pred) > maxValidPred {
 				return HorizonOffsets{}, CVMetrics{}, fmt.Errorf("chronological CV fold %d produced invalid out-of-fold prediction: %v", k, pred)
 			}
 			res := Y[i] - pred
 
-			bin := HorizonBinForLeadTimeWithBins(leadHours, horizonBins)
+			bin := horizonResolver.resolve(leadHours)
 			if bin >= numBins {
 				bin = numBins - 1
 			}
@@ -167,31 +177,7 @@ func ChronologicalCVWithOptions(
 		}
 	}
 
-	valN := float64(len(allValActuals))
-	var valMAE, valRMSE, rSquared float64
-	if valN > 0 {
-		var sumY float64
-		for _, y := range allValActuals {
-			sumY += y
-		}
-		meanY := sumY / valN
-
-		var maeSum, sse, sst float64
-		for i := 0; i < len(allValActuals); i++ {
-			diff := allValActuals[i] - allValPredictions[i]
-			maeSum += math.Abs(diff)
-			sse += diff * diff
-			yDiff := allValActuals[i] - meanY
-			sst += yDiff * yDiff
-		}
-		valMAE = maeSum / valN
-		valRMSE = math.Sqrt(sse / valN)
-		if sst > 1e-9 {
-			rSquared = 1.0 - (sse / sst)
-		} else {
-			rSquared = 1.0
-		}
-	}
+	valMAE, valRMSE, rSquared := computeRegressionMetrics(allValActuals, allValPredictions)
 
 	metrics := CVMetrics{
 		ValidationMAE:     valMAE,

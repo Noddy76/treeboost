@@ -616,3 +616,85 @@ func FuzzChronologicalCVWithOptions(f *testing.F) {
 		}
 	})
 }
+
+func TestChronologicalCVWithOptions_InvalidConfigsReturnErrorWithoutPanic(t *testing.T) {
+	const n = 30
+	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	X := make([]FeatureVector, n)
+	Y := make([]float64, n)
+	timestamps := make([]time.Time, n)
+	for i := 0; i < n; i++ {
+		timestamps[i] = baseTime.Add(time.Duration(i) * time.Hour)
+		X[i] = FeatureVector{Values: []float64{float64(i), float64(i) * 0.5}}
+		Y[i] = 10.0 + float64(i)
+	}
+	opts := ChronologicalCVOptions{NumFolds: 3, LeadTimeFeatureIndex: -1}
+
+	base := func() EnsembleConfig {
+		cfg := DefaultEnsembleConfig()
+		cfg.CatBoost.Iterations = 3
+		cfg.LightGBM.Estimators = 3
+		cfg.ExtraTrees.Estimators = 3
+		return cfg
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*EnsembleConfig)
+	}{
+		{"unknown top-level loss", func(c *EnsembleConfig) { c.LossFunction = "huber" }},
+		{"invalid top-level quantile", func(c *EnsembleConfig) { c.LossFunction = LossPinball; c.Quantile = 1.0 }},
+		{"negative weight", func(c *EnsembleConfig) { c.CatBoostWeight = -0.1 }},
+		{"NaN weight", func(c *EnsembleConfig) { c.LightGBMWeight = math.NaN() }},
+		{"negative CatBoost LR", func(c *EnsembleConfig) { c.CatBoost.LearningRate = -0.05 }},
+		{"Inf LightGBM LR", func(c *EnsembleConfig) { c.LightGBM.LearningRate = math.Inf(1) }},
+		{"negative top-level patience", func(c *EnsembleConfig) { c.EarlyStoppingPatience = -1 }},
+		{"negative nested CatBoost patience", func(c *EnsembleConfig) { c.CatBoost.EarlyStoppingPatience = -2 }},
+		{"invalid top-level colsample", func(c *EnsembleConfig) { c.ColsampleByTree = 1.5 }},
+		{"invalid nested LightGBM colsample", func(c *EnsembleConfig) { c.LightGBM.ColsampleByNode = -0.2 }},
+		{"invalid nested ExtraTrees loss", func(c *EnsembleConfig) { c.ExtraTrees.LossFunction = "unknown" }},
+		{"top-level ValidationX/Y length mismatch", func(c *EnsembleConfig) {
+			c.ValidationX = X[:2]
+			c.ValidationY = Y[:1]
+		}},
+		{"top-level ValidationW length mismatch", func(c *EnsembleConfig) {
+			c.ValidationX = X[:2]
+			c.ValidationY = Y[:2]
+			c.ValidationW = []float64{1.0}
+		}},
+		{"nested CatBoost ValidationData feature count mismatch", func(c *EnsembleConfig) {
+			c.CatBoost.ValidationData = ColumnarDataset{
+				NumSamples:  2,
+				NumFeatures: 3,
+				Features:    make([]float64, 6),
+				Targets:     []float64{1.0, 2.0},
+			}
+		}},
+		{"nested LightGBM truncated ValidationData.Features", func(c *EnsembleConfig) {
+			c.LightGBM.ValidationData = ColumnarDataset{
+				NumSamples:  2,
+				NumFeatures: 2,
+				Features:    make([]float64, 3),
+				Targets:     []float64{1.0, 2.0},
+			}
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base()
+			tc.mutate(&cfg)
+
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("ChronologicalCVWithOptions panicked instead of returning error: %v", r)
+				}
+			}()
+
+			_, _, err := ChronologicalCVWithOptions(X, Y, timestamps, cfg, opts)
+			if err == nil {
+				t.Fatalf("expected non-nil error for %s, got nil", tc.name)
+			}
+		})
+	}
+}

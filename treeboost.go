@@ -151,32 +151,40 @@ func (m *Model) computeMetricsColumnar(data ColumnarDataset) {
 	m.applyMetrics(data.Targets, preds)
 }
 
-// applyMetrics updates MAE, RMSE, RSquared (and PinballLoss for pinball models) from targets Y and predictions preds.
-func (m *Model) applyMetrics(Y []float64, preds []float64) {
-	n := float64(len(Y))
+// computeRegressionMetrics computes MAE, RMSE, and R^2 between actuals and preds.
+func computeRegressionMetrics(actuals, preds []float64) (mae, rmse, rSquared float64) {
+	if len(actuals) == 0 || len(actuals) != len(preds) {
+		return 0.0, 0.0, 0.0
+	}
+	n := float64(len(actuals))
 	var sumY float64
-	for _, y := range Y {
+	for _, y := range actuals {
 		sumY += y
 	}
 	meanY := sumY / n
 
 	var maeSum, sse, sst float64
-	for i := 0; i < len(Y); i++ {
-		pred := preds[i]
-		diff := Y[i] - pred
+	for i := 0; i < len(actuals); i++ {
+		diff := actuals[i] - preds[i]
 		maeSum += math.Abs(diff)
 		sse += diff * diff
-		yDiff := Y[i] - meanY
+		yDiff := actuals[i] - meanY
 		sst += yDiff * yDiff
 	}
 
-	m.MAE = maeSum / n
-	m.RMSE = math.Sqrt(sse / n)
+	mae = maeSum / n
+	rmse = math.Sqrt(sse / n)
 	if sst > 1e-9 {
-		m.RSquared = 1.0 - (sse / sst)
+		rSquared = 1.0 - (sse / sst)
 	} else {
-		m.RSquared = 1.0
+		rSquared = 1.0
 	}
+	return mae, rmse, rSquared
+}
+
+// applyMetrics updates MAE, RMSE, RSquared (and PinballLoss for pinball models) from targets Y and predictions preds.
+func (m *Model) applyMetrics(Y []float64, preds []float64) {
+	m.MAE, m.RMSE, m.RSquared = computeRegressionMetrics(Y, preds)
 	if m.LossFunction == LossPinball {
 		m.PinballLoss = PinballLoss(Y, preds, nil, m.Quantile)
 	}
