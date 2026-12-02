@@ -17,7 +17,6 @@ package treeboost
 import (
 	"fmt"
 	"math"
-	"math/rand"
 )
 
 // LightGBMParams holds hyperparameters for Leaf-wise GBDT (best-first tree growth).
@@ -129,7 +128,18 @@ func evaluateLeafwiseFeatureSplits(
 	return res
 }
 
-func trainLeafwiseTreeColumnarWithColsample(ws *TrainWorkspace, data ColumnarDataset, maxDepth int, maxLeaves int, minChildSamples int, lambda float64, maxLeaf float64, lossFunction string, quantile float64, residuals []float64, colsampleByNode float64, treeFeatures []int, rng *rand.Rand) []Node {
+func buildLeafwiseTree(ctx *treeBuildContext, maxDepth, maxLeaves, minChildSamples int) []Node {
+	ws := ctx.ws
+	data := ctx.data
+	lambda := ctx.lambda
+	maxLeaf := ctx.maxLeaf
+	lossFunction := ctx.lossFunction
+	quantile := ctx.quantile
+	residuals := ctx.residuals
+	colsampleByNode := ctx.colsampleByNode
+	treeFeatures := ctx.treeFeatures
+	rng := ctx.rng
+
 	if maxDepth < 0 {
 		maxDepth = 0
 	}
@@ -344,7 +354,17 @@ func trainLeafwiseTreeColumnarWithColsample(ws *TrainWorkspace, data ColumnarDat
 }
 
 func trainLeafwiseTreeColumnar(ws *TrainWorkspace, data ColumnarDataset, maxDepth int, maxLeaves int, minChildSamples int, lambda float64, maxLeaf float64, lossFunction string, quantile float64, residuals []float64) []Node {
-	return trainLeafwiseTreeColumnarWithColsample(ws, data, maxDepth, maxLeaves, minChildSamples, lambda, maxLeaf, lossFunction, quantile, residuals, 1.0, nil, nil)
+	ctx := treeBuildContext{
+		ws:              ws,
+		data:            data,
+		lambda:          lambda,
+		maxLeaf:         maxLeaf,
+		lossFunction:    lossFunction,
+		quantile:        quantile,
+		residuals:       residuals,
+		colsampleByNode: 1.0,
+	}
+	return buildLeafwiseTree(&ctx, maxDepth, maxLeaves, minChildSamples)
 }
 
 func trainLeafwiseTree(ws *TrainWorkspace, X []FeatureVector, Y []float64, W []float64, maxDepth int, maxLeaves int, minChildSamples int, lambda float64, maxLeaf float64) []Node {
@@ -354,129 +374,25 @@ func trainLeafwiseTree(ws *TrainWorkspace, X []FeatureVector, Y []float64, W []f
 
 // TrainLeafwiseGBDTColumnar fits a leaf-wise GBDT on ColumnarDataset without per-iteration conversions.
 func TrainLeafwiseGBDTColumnar(data ColumnarDataset, params LightGBMParams) ([]Tree, float64) {
-	validateQuantileParams(params.LossFunction, params.Quantile)
-	validateLearningRate("learning_rate", params.LearningRate)
-	validateEarlyStopping(params.EarlyStoppingPatience)
-	colsampleByTree := resolveColsample("colsample_bytree", params.ColsampleByTree)
-	colsampleByNode := resolveColsample("colsample_bynode", params.ColsampleByNode)
-
-	data = prepareColumnarDataset(data, true)
-	n := data.NumSamples
-	if n == 0 {
-		return nil, 0.0
-	}
-	maxLeaf := resolveMaxLeafValue(params.MaxLeafValue)
-	baseValue := 0.0
-	if params.LossFunction == LossPinball {
-		baseValue = WeightedQuantile(data.Targets, data.Weights, params.Quantile)
-	} else {
-		sumW, sumWY := computeWeightedSumContiguous(data.Weights, data.Targets)
-		if sumW > 1e-9 {
-			baseValue = sumWY / sumW
-		}
-	}
-	baseValue = clampLeafValue(baseValue, maxLeaf)
-
-	if params.Estimators <= 0 {
-		return nil, baseValue
-	}
-
-	valData := resolveValidationColumnar(data, params.ValidationData, params.ValidationX, params.ValidationY, params.ValidationW)
-	useEarlyStopping := params.EarlyStoppingPatience > 0 && valData.NumSamples > 0
-
-	var valPreds []float64
-	bestValLoss := math.MaxFloat64
-	bestIter := -1
-	patienceCount := 0
-
-	if useEarlyStopping {
-		valPreds = make([]float64, valData.NumSamples)
-		for i := 0; i < valData.NumSamples; i++ {
-			valPreds[i] = baseValue
-		}
-		bestValLoss = computeValidationLoss(valData, valPreds, params.LossFunction == LossPinball, params.Quantile)
-	}
-
-	preds := make([]float64, n)
-	for i := 0; i < n; i++ {
-		preds[i] = baseValue
-	}
-
-	trees := make([]Tree, 0, params.Estimators)
-	residuals := make([]float64, n)
-	var gradients []float64
-	isPinball := params.LossFunction == LossPinball
-	if isPinball {
-		gradients = make([]float64, n)
-	}
-
-	ws := acquireWorkspace(data.NumSamples, data.NumFeatures)
-	defer releaseWorkspace(ws)
-
-	rng := rand.New(rand.NewSource(42))
-	allFeatures := make([]int, data.NumFeatures)
-	for i := 0; i < data.NumFeatures; i++ {
-		allFeatures[i] = i
-	}
-
-	iterData := data
-	for m := 0; m < params.Estimators; m++ {
-		for i := 0; i < n; i++ {
-			residuals[i] = data.Targets[i] - preds[i]
-		}
-		if isPinball {
-			q := params.Quantile
-			for i := 0; i < n; i++ {
-				r := residuals[i]
-				if r > 0 {
-					gradients[i] = q
-				} else if r < 0 {
-					gradients[i] = q - 1.0
-				} else {
-					gradients[i] = 0.0
-				}
-			}
-			iterData.Targets = gradients
-		} else {
-			iterData.Targets = residuals
-		}
-
-		// Feature subsampling per tree
-		treeFeatures := allFeatures
-		if colsampleByTree > 0.0 && colsampleByTree < 1.0 {
-			treeFeatures = sampleFeatures(allFeatures, colsampleByTree, ws.TreeFeatureIdxs, ws.PermBuf, rng)
-		}
-
-		treeNodes := trainLeafwiseTreeColumnarWithColsample(ws, iterData, params.MaxDepth, params.MaxLeaves, params.MinChildSamples, params.L2LeafReg, maxLeaf, params.LossFunction, params.Quantile, residuals, colsampleByNode, treeFeatures, rng)
-		trees = append(trees, Tree{Nodes: treeNodes})
-
-		for i := 0; i < n; i++ {
-			preds[i] += params.LearningRate * EvaluateTreeColumnar(treeNodes, iterData, i)
-		}
-
-		if useEarlyStopping {
-			for i := 0; i < valData.NumSamples; i++ {
-				valPreds[i] += params.LearningRate * EvaluateTreeColumnar(treeNodes, valData, i)
-			}
-			valLoss := computeValidationLoss(valData, valPreds, isPinball, params.Quantile)
-			if valLoss < bestValLoss-1e-12 {
-				bestValLoss = valLoss
-				bestIter = m
-				patienceCount = 0
-			} else {
-				patienceCount++
-				if patienceCount >= params.EarlyStoppingPatience {
-					break
-				}
-			}
-		}
-	}
-
-	if useEarlyStopping {
-		trees = trees[:bestIter+1]
-	}
-
-	return trees, baseValue
+	return trainBoostedTreesColumnar(data, boostedLoopConfig{
+		kind:                  treeKindLeafwise,
+		iterations:            params.Estimators,
+		learningRate:          params.LearningRate,
+		l2LeafReg:             params.L2LeafReg,
+		maxLeafValue:          params.MaxLeafValue,
+		lossFunction:          params.LossFunction,
+		quantile:              params.Quantile,
+		colsampleByTree:       params.ColsampleByTree,
+		colsampleByNode:       params.ColsampleByNode,
+		earlyStoppingPatience: params.EarlyStoppingPatience,
+		validationData:        params.ValidationData,
+		validationX:           params.ValidationX,
+		validationY:           params.ValidationY,
+		validationW:           params.ValidationW,
+		maxDepth:              params.MaxDepth,
+		maxLeaves:             params.MaxLeaves,
+		minChildSamples:       params.MinChildSamples,
+	})
 }
 
 // TrainLeafwiseGBDT fits a leaf-wise (LightGBM-style) gradient boosted decision tree ensemble.

@@ -31,28 +31,54 @@ type ExtraTreesParams struct {
 	Quantile       float64 `json:"quantile,omitempty"`
 }
 
-func trainExtraTreeNodes(ws *TrainWorkspace, rng *rand.Rand, data ColumnarDataset, sampleIdxs []int, start, end int, depth int, maxDepth int, minSamplesLeaf int, maxFeatures float64, maxLeaf float64, nodes *[]Node, lossFunction string, quantile float64) int {
-	if minSamplesLeaf < 1 {
-		minSamplesLeaf = 1
+// extraTreeContext carries per-tree ExtraTrees construction state on the stack.
+type extraTreeContext struct {
+	ws             *TrainWorkspace
+	rng            *rand.Rand
+	data           ColumnarDataset
+	sampleIdxs     []int
+	maxDepth       int
+	minSamplesLeaf int
+	maxFeatures    float64
+	maxLeaf        float64
+	nodes          []Node
+	lossFunction   string
+	quantile       float64
+}
+
+func buildExtraTreeNodes(ctx *extraTreeContext, start, end, depth int) int {
+	if ctx.minSamplesLeaf < 1 {
+		ctx.minSamplesLeaf = 1
 	}
-	if maxDepth < 0 {
-		maxDepth = 0
+	if ctx.maxDepth < 0 {
+		ctx.maxDepth = 0
 	}
-	if maxFeatures <= 0.0 || math.IsNaN(maxFeatures) || math.IsInf(maxFeatures, 0) {
-		maxFeatures = 1.0
-	} else if maxFeatures > 1.0 {
-		maxFeatures = 1.0
+	if ctx.maxFeatures <= 0.0 || math.IsNaN(ctx.maxFeatures) || math.IsInf(ctx.maxFeatures, 0) {
+		ctx.maxFeatures = 1.0
+	} else if ctx.maxFeatures > 1.0 {
+		ctx.maxFeatures = 1.0
 	}
-	if data.NumSamples > 0 && len(data.Weights) == 0 {
-		weights := make([]float64, data.NumSamples)
+	if ctx.data.NumSamples > 0 && len(ctx.data.Weights) == 0 {
+		weights := make([]float64, ctx.data.NumSamples)
 		for i := range weights {
 			weights[i] = 1.0
 		}
-		data.Weights = weights
+		ctx.data.Weights = weights
 	}
+	ws := ctx.ws
+	rng := ctx.rng
+	data := ctx.data
+	sampleIdxs := ctx.sampleIdxs
+	maxDepth := ctx.maxDepth
+	minSamplesLeaf := ctx.minSamplesLeaf
+	maxFeatures := ctx.maxFeatures
+	maxLeaf := ctx.maxLeaf
+	lossFunction := ctx.lossFunction
+	quantile := ctx.quantile
+
 	nSamples := end - start
-	currIdx := len(*nodes)
-	*nodes = append(*nodes, Node{NodeID: currIdx, SplitFeature: -1, LeftChild: -1, RightChild: -1})
+	currIdx := len(ctx.nodes)
+	ctx.nodes = append(ctx.nodes, Node{NodeID: currIdx, SplitFeature: -1, LeftChild: -1, RightChild: -1})
 
 	if nSamples < minSamplesLeaf || depth >= maxDepth {
 		leafVal := 0.0
@@ -74,7 +100,7 @@ func trainExtraTreeNodes(ws *TrainWorkspace, rng *rand.Rand, data ColumnarDatase
 				leafVal = sumWY / den
 			}
 		}
-		(*nodes)[currIdx].LeafValue = clampLeafValue(leafVal, maxLeaf)
+		ctx.nodes[currIdx].LeafValue = clampLeafValue(leafVal, maxLeaf)
 		return currIdx
 	}
 
@@ -88,7 +114,7 @@ func trainExtraTreeNodes(ws *TrainWorkspace, rng *rand.Rand, data ColumnarDatase
 		sumWY2 += w * y * y
 	}
 	if sumW <= 1e-9 {
-		(*nodes)[currIdx].LeafValue = 0.0
+		ctx.nodes[currIdx].LeafValue = 0.0
 		return currIdx
 	}
 	var defaultLeafVal float64
@@ -103,7 +129,7 @@ func trainExtraTreeNodes(ws *TrainWorkspace, rng *rand.Rand, data ColumnarDatase
 	}
 	errVal := sumWY2 - (sumWY*sumWY)/sumW
 	if errVal <= 1e-9 || math.IsNaN(errVal) {
-		(*nodes)[currIdx].LeafValue = defaultLeafVal
+		ctx.nodes[currIdx].LeafValue = defaultLeafVal
 		return currIdx
 	}
 
@@ -219,24 +245,24 @@ func trainExtraTreeNodes(ws *TrainWorkspace, rng *rand.Rand, data ColumnarDatase
 	}
 
 	if bestFeature == -1 {
-		(*nodes)[currIdx].LeafValue = defaultLeafVal
+		ctx.nodes[currIdx].LeafValue = defaultLeafVal
 		return currIdx
 	}
 
 	mid := partitionSamplesInPlace(sampleIdxs, start, end, data.Features, bestFeature*data.NumSamples, bestVal)
 	if mid == start || mid == end {
-		(*nodes)[currIdx].LeafValue = defaultLeafVal
+		ctx.nodes[currIdx].LeafValue = defaultLeafVal
 		return currIdx
 	}
 
-	(*nodes)[currIdx].SplitFeature = bestFeature
-	(*nodes)[currIdx].SplitValue = bestVal
+	ctx.nodes[currIdx].SplitFeature = bestFeature
+	ctx.nodes[currIdx].SplitValue = bestVal
 
-	leftIdx := trainExtraTreeNodes(ws, rng, data, sampleIdxs, start, mid, depth+1, maxDepth, minSamplesLeaf, maxFeatures, maxLeaf, nodes, lossFunction, quantile)
-	rightIdx := trainExtraTreeNodes(ws, rng, data, sampleIdxs, mid, end, depth+1, maxDepth, minSamplesLeaf, maxFeatures, maxLeaf, nodes, lossFunction, quantile)
+	leftIdx := buildExtraTreeNodes(ctx, start, mid, depth+1)
+	rightIdx := buildExtraTreeNodes(ctx, mid, end, depth+1)
 
-	(*nodes)[currIdx].LeftChild = leftIdx
-	(*nodes)[currIdx].RightChild = rightIdx
+	ctx.nodes[currIdx].LeftChild = leftIdx
+	ctx.nodes[currIdx].RightChild = rightIdx
 
 	return currIdx
 }
@@ -245,9 +271,19 @@ func trainExtraTree(ws *TrainWorkspace, rng *rand.Rand, X []FeatureVector, Y []f
 	data := ToColumnar(X, Y, W)
 	sampleIdxs := make([]int, len(indices))
 	copy(sampleIdxs, indices)
-	nodes := make([]Node, 0, 64)
-	trainExtraTreeNodes(ws, rng, data, sampleIdxs, 0, len(indices), depth, maxDepth, minSamplesLeaf, maxFeatures, maxLeaf, &nodes, "", 0.0)
-	return nodes
+	ctx := extraTreeContext{
+		ws:             ws,
+		rng:            rng,
+		data:           data,
+		sampleIdxs:     sampleIdxs,
+		maxDepth:       maxDepth,
+		minSamplesLeaf: minSamplesLeaf,
+		maxFeatures:    maxFeatures,
+		maxLeaf:        maxLeaf,
+		nodes:          make([]Node, 0, 64),
+	}
+	buildExtraTreeNodes(&ctx, 0, len(indices), depth)
+	return ctx.nodes
 }
 
 // TrainExtraTreesColumnar fits an ExtraTrees regression ensemble on ColumnarDataset without per-iteration conversions.
@@ -276,9 +312,21 @@ func TrainExtraTreesColumnar(data ColumnarDataset, params ExtraTreesParams) []Tr
 			sampleIdxs[i] = i
 		}
 
-		nodes := make([]Node, 0, 64)
-		trainExtraTreeNodes(ws, rng, data, sampleIdxs, 0, data.NumSamples, 0, 12, minSamplesLeaf, params.MaxFeatures, maxLeaf, &nodes, params.LossFunction, params.Quantile)
-		trees = append(trees, Tree{Nodes: nodes})
+		ctx := extraTreeContext{
+			ws:             ws,
+			rng:            rng,
+			data:           data,
+			sampleIdxs:     sampleIdxs,
+			maxDepth:       12,
+			minSamplesLeaf: minSamplesLeaf,
+			maxFeatures:    params.MaxFeatures,
+			maxLeaf:        maxLeaf,
+			nodes:          make([]Node, 0, 64),
+			lossFunction:   params.LossFunction,
+			quantile:       params.Quantile,
+		}
+		buildExtraTreeNodes(&ctx, 0, data.NumSamples, 0)
+		trees = append(trees, Tree{Nodes: ctx.nodes})
 	}
 
 	return trees

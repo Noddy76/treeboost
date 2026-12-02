@@ -17,6 +17,7 @@ package treeboost
 import (
 	"fmt"
 	"math"
+	"math/rand"
 )
 
 // DefaultMaxLeafValue defines the default ceiling on individual tree leaf predictions (1e4).
@@ -224,4 +225,200 @@ func prepareColumnarDataset(data ColumnarDataset, needBinned bool) ColumnarDatas
 		data.Binned = QuantizeDataset(data, 256)
 	}
 	return data
+}
+
+type treeKind uint8
+
+const (
+	treeKindSymmetric treeKind = iota
+	treeKindLeafwise
+)
+
+// treeBuildContext carries per-iteration tree construction state on the stack.
+type treeBuildContext struct {
+	ws              *TrainWorkspace
+	data            ColumnarDataset
+	lambda          float64
+	maxLeaf         float64
+	lossFunction    string
+	quantile        float64
+	residuals       []float64
+	colsampleByNode float64
+	treeFeatures    []int
+	rng             *rand.Rand
+}
+
+type boostedLoopConfig struct {
+	kind                  treeKind
+	iterations            int
+	learningRate          float64
+	l2LeafReg             float64
+	maxLeafValue          float64
+	lossFunction          string
+	quantile              float64
+	colsampleByTree       float64
+	colsampleByNode       float64
+	earlyStoppingPatience int
+	validationData        ColumnarDataset
+	validationX           []FeatureVector
+	validationY           []float64
+	validationW           []float64
+
+	// Symmetric-specific parameters
+	depth int
+
+	// Leaf-wise-specific parameters
+	maxDepth        int
+	maxLeaves       int
+	minChildSamples int
+}
+
+// trainBoostedTreesColumnar runs the shared GBDT boosting loop for both symmetric and leaf-wise
+// tree builders, using direct enum dispatch so treeBuildContext stays stack-allocated.
+func trainBoostedTreesColumnar(data ColumnarDataset, cfg boostedLoopConfig) ([]Tree, float64) {
+	validateQuantileParams(cfg.lossFunction, cfg.quantile)
+	validateLearningRate("learning_rate", cfg.learningRate)
+	validateEarlyStopping(cfg.earlyStoppingPatience)
+	colsampleByTree := resolveColsample("colsample_bytree", cfg.colsampleByTree)
+	colsampleByNode := resolveColsample("colsample_bynode", cfg.colsampleByNode)
+
+	data = prepareColumnarDataset(data, true)
+	n := data.NumSamples
+	if n == 0 {
+		return nil, 0.0
+	}
+	maxLeaf := resolveMaxLeafValue(cfg.maxLeafValue)
+	isPinball := cfg.lossFunction == LossPinball
+	baseValue := 0.0
+	if isPinball {
+		baseValue = WeightedQuantile(data.Targets, data.Weights, cfg.quantile)
+	} else {
+		sumW, sumWY := computeWeightedSumContiguous(data.Weights, data.Targets)
+		if sumW > 1e-9 {
+			baseValue = sumWY / sumW
+		}
+	}
+	baseValue = clampLeafValue(baseValue, maxLeaf)
+
+	if cfg.iterations <= 0 {
+		return nil, baseValue
+	}
+
+	valData := resolveValidationColumnar(data, cfg.validationData, cfg.validationX, cfg.validationY, cfg.validationW)
+	useEarlyStopping := cfg.earlyStoppingPatience > 0 && valData.NumSamples > 0
+
+	var valPreds []float64
+	bestValLoss := math.MaxFloat64
+	bestIter := -1
+	patienceCount := 0
+
+	if useEarlyStopping {
+		valPreds = make([]float64, valData.NumSamples)
+		for i := 0; i < valData.NumSamples; i++ {
+			valPreds[i] = baseValue
+		}
+		bestValLoss = computeValidationLoss(valData, valPreds, isPinball, cfg.quantile)
+	}
+
+	preds := make([]float64, n)
+	for i := 0; i < n; i++ {
+		preds[i] = baseValue
+	}
+
+	trees := make([]Tree, 0, cfg.iterations)
+	residuals := make([]float64, n)
+	var gradients []float64
+	if isPinball {
+		gradients = make([]float64, n)
+	}
+
+	ws := acquireWorkspace(data.NumSamples, data.NumFeatures)
+	defer releaseWorkspace(ws)
+
+	var rng *rand.Rand
+	if colsampleByTree < 1.0 || colsampleByNode < 1.0 {
+		rng = rand.New(rand.NewSource(42))
+	}
+	allFeatures := make([]int, data.NumFeatures)
+	for i := 0; i < data.NumFeatures; i++ {
+		allFeatures[i] = i
+	}
+
+	iterData := data
+	for m := 0; m < cfg.iterations; m++ {
+		for i := 0; i < n; i++ {
+			residuals[i] = data.Targets[i] - preds[i]
+		}
+		if isPinball {
+			q := cfg.quantile
+			for i := 0; i < n; i++ {
+				r := residuals[i]
+				if r > 0 {
+					gradients[i] = q
+				} else if r < 0 {
+					gradients[i] = q - 1.0
+				} else {
+					gradients[i] = 0.0
+				}
+			}
+			iterData.Targets = gradients
+		} else {
+			iterData.Targets = residuals
+		}
+
+		// Feature subsampling per tree
+		treeFeatures := allFeatures
+		if colsampleByTree > 0.0 && colsampleByTree < 1.0 {
+			treeFeatures = sampleFeatures(allFeatures, colsampleByTree, ws.TreeFeatureIdxs, ws.PermBuf, rng)
+		}
+
+		ctx := treeBuildContext{
+			ws:              ws,
+			data:            iterData,
+			lambda:          cfg.l2LeafReg,
+			maxLeaf:         maxLeaf,
+			lossFunction:    cfg.lossFunction,
+			quantile:        cfg.quantile,
+			residuals:       residuals,
+			colsampleByNode: colsampleByNode,
+			treeFeatures:    treeFeatures,
+			rng:             rng,
+		}
+
+		var treeNodes []Node
+		switch cfg.kind {
+		case treeKindSymmetric:
+			treeNodes = buildSymmetricTree(&ctx, cfg.depth)
+		case treeKindLeafwise:
+			treeNodes = buildLeafwiseTree(&ctx, cfg.maxDepth, cfg.maxLeaves, cfg.minChildSamples)
+		}
+		trees = append(trees, Tree{Nodes: treeNodes})
+
+		for i := 0; i < n; i++ {
+			preds[i] += cfg.learningRate * EvaluateTreeColumnar(treeNodes, iterData, i)
+		}
+
+		if useEarlyStopping {
+			for i := 0; i < valData.NumSamples; i++ {
+				valPreds[i] += cfg.learningRate * EvaluateTreeColumnar(treeNodes, valData, i)
+			}
+			valLoss := computeValidationLoss(valData, valPreds, isPinball, cfg.quantile)
+			if valLoss < bestValLoss-1e-12 {
+				bestValLoss = valLoss
+				bestIter = m
+				patienceCount = 0
+			} else {
+				patienceCount++
+				if patienceCount >= cfg.earlyStoppingPatience {
+					break
+				}
+			}
+		}
+	}
+
+	if useEarlyStopping {
+		trees = trees[:bestIter+1]
+	}
+
+	return trees, baseValue
 }

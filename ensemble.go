@@ -234,17 +234,14 @@ func TrainEnsembleWithWeights(X []FeatureVector, Y []float64, W []float64, confi
 	return TrainEnsembleColumnar(ToColumnar(X, Y, W), config)
 }
 
-// TrainEnsembleColumnar trains a multi-algorithm tree ensemble (CatBoost-style symmetric GBDT,
-// LightGBM-style leaf-wise GBDT, and ExtraTrees) directly on a ColumnarDataset.
-//
-// If data.Binned.Bins is already populated the pre-binned uint8 matrix is reused as-is (it is only
-// read, so callers may share one ColumnarDataset across concurrent trainings without re-sorting).
-// Otherwise the dataset is quantized into 256 equal-frequency bins. Nil data.Weights default to 1.0.
-// The caller's dataset is never mutated.
-func TrainEnsembleColumnar(data ColumnarDataset, config EnsembleConfig) *Model {
-	validateEnsembleConfig(config)
-	data = prepareColumnarDataset(data, true)
+func clampSubModelMaxLeaf(subMax, maxLeaf float64) float64 {
+	if subMax <= 0.0 || subMax > maxLeaf || math.IsNaN(subMax) || math.IsInf(subMax, 0) {
+		return maxLeaf
+	}
+	return subMax
+}
 
+func resolveEnsembleSubConfigs(config EnsembleConfig) (CatBoostParams, LightGBMParams, ExtraTreesParams, float64) {
 	if config.LossFunction == LossPinball {
 		if config.CatBoost.LossFunction == "" {
 			config.CatBoost.LossFunction = LossPinball
@@ -301,15 +298,38 @@ func TrainEnsembleColumnar(data ColumnarDataset, config EnsembleConfig) *Model {
 	}
 
 	maxLeaf := resolveMaxLeafValue(config.MaxLeafValue)
-	if cbParams.MaxLeafValue <= 0.0 || cbParams.MaxLeafValue > maxLeaf || math.IsNaN(cbParams.MaxLeafValue) || math.IsInf(cbParams.MaxLeafValue, 0) {
-		cbParams.MaxLeafValue = maxLeaf
+	cbParams.MaxLeafValue = clampSubModelMaxLeaf(cbParams.MaxLeafValue, maxLeaf)
+	lgbParams.MaxLeafValue = clampSubModelMaxLeaf(lgbParams.MaxLeafValue, maxLeaf)
+	etParams.MaxLeafValue = clampSubModelMaxLeaf(etParams.MaxLeafValue, maxLeaf)
+
+	return cbParams, lgbParams, etParams, maxLeaf
+}
+
+func scaleAndAppendTrees(dst, src []Tree, factor, maxLeaf float64) []Tree {
+	for i := range src {
+		ScaleTreeLeavesInPlace(&src[i], factor)
+		for j := range src[i].Nodes {
+			if src[i].Nodes[j].SplitFeature == -1 {
+				src[i].Nodes[j].LeafValue = clampLeafValue(src[i].Nodes[j].LeafValue, maxLeaf)
+			}
+		}
+		dst = append(dst, src[i])
 	}
-	if lgbParams.MaxLeafValue <= 0.0 || lgbParams.MaxLeafValue > maxLeaf || math.IsNaN(lgbParams.MaxLeafValue) || math.IsInf(lgbParams.MaxLeafValue, 0) {
-		lgbParams.MaxLeafValue = maxLeaf
-	}
-	if etParams.MaxLeafValue <= 0.0 || etParams.MaxLeafValue > maxLeaf || math.IsNaN(etParams.MaxLeafValue) || math.IsInf(etParams.MaxLeafValue, 0) {
-		etParams.MaxLeafValue = maxLeaf
-	}
+	return dst
+}
+
+// TrainEnsembleColumnar trains a multi-algorithm tree ensemble (CatBoost-style symmetric GBDT,
+// LightGBM-style leaf-wise GBDT, and ExtraTrees) directly on a ColumnarDataset.
+//
+// If data.Binned.Bins is already populated the pre-binned uint8 matrix is reused as-is (it is only
+// read, so callers may share one ColumnarDataset across concurrent trainings without re-sorting).
+// Otherwise the dataset is quantized into 256 equal-frequency bins. Nil data.Weights default to 1.0.
+// The caller's dataset is never mutated.
+func TrainEnsembleColumnar(data ColumnarDataset, config EnsembleConfig) *Model {
+	validateEnsembleConfig(config)
+	data = prepareColumnarDataset(data, true)
+
+	cbParams, lgbParams, etParams, maxLeaf := resolveEnsembleSubConfigs(config)
 
 	cbW, lgbW, etW := normalizeEnsembleWeights(
 		config.CatBoostWeight, config.LightGBMWeight, config.ExtraTreesWeight,
@@ -320,45 +340,16 @@ func TrainEnsembleColumnar(data ColumnarDataset, config EnsembleConfig) *Model {
 	lgbTrees, lgbBase := TrainLeafwiseGBDTColumnar(data, lgbParams)
 	etTrees := TrainExtraTreesColumnar(data, etParams)
 
-	combinedBase := cbW*cbBase + lgbW*lgbBase
-	combinedBase = clampLeafValue(combinedBase, maxLeaf)
+	combinedBase := clampLeafValue(cbW*cbBase+lgbW*lgbBase, maxLeaf)
 
-	totalTrees := len(cbTrees) + len(lgbTrees) + len(etTrees)
-	combinedTrees := make([]Tree, 0, totalTrees)
-
-	for i := range cbTrees {
-		ScaleTreeLeavesInPlace(&cbTrees[i], cbW*cbParams.LearningRate)
-		for j := range cbTrees[i].Nodes {
-			if cbTrees[i].Nodes[j].SplitFeature == -1 {
-				cbTrees[i].Nodes[j].LeafValue = clampLeafValue(cbTrees[i].Nodes[j].LeafValue, maxLeaf)
-			}
-		}
-		combinedTrees = append(combinedTrees, cbTrees[i])
-	}
-
-	for i := range lgbTrees {
-		ScaleTreeLeavesInPlace(&lgbTrees[i], lgbW*lgbParams.LearningRate)
-		for j := range lgbTrees[i].Nodes {
-			if lgbTrees[i].Nodes[j].SplitFeature == -1 {
-				lgbTrees[i].Nodes[j].LeafValue = clampLeafValue(lgbTrees[i].Nodes[j].LeafValue, maxLeaf)
-			}
-		}
-		combinedTrees = append(combinedTrees, lgbTrees[i])
-	}
-
+	combinedTrees := make([]Tree, 0, len(cbTrees)+len(lgbTrees)+len(etTrees))
+	combinedTrees = scaleAndAppendTrees(combinedTrees, cbTrees, cbW*cbParams.LearningRate, maxLeaf)
+	combinedTrees = scaleAndAppendTrees(combinedTrees, lgbTrees, lgbW*lgbParams.LearningRate, maxLeaf)
 	etScale := 0.0
 	if len(etTrees) > 0 {
 		etScale = etW / float64(len(etTrees))
 	}
-	for i := range etTrees {
-		ScaleTreeLeavesInPlace(&etTrees[i], etScale)
-		for j := range etTrees[i].Nodes {
-			if etTrees[i].Nodes[j].SplitFeature == -1 {
-				etTrees[i].Nodes[j].LeafValue = clampLeafValue(etTrees[i].Nodes[j].LeafValue, maxLeaf)
-			}
-		}
-		combinedTrees = append(combinedTrees, etTrees[i])
-	}
+	combinedTrees = scaleAndAppendTrees(combinedTrees, etTrees, etScale, maxLeaf)
 
 	model := &Model{
 		TrainedAt:    time.Now().UTC(),
