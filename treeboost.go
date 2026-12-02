@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -228,6 +229,11 @@ func (m *Model) PredictBatch(features []float64, nSamples int) []float64 {
 	return results
 }
 
+var (
+	defaultHorizonBinNames  = [6]string{"0-6h", "6-12h", "12-24h", "24-36h", "36-48h", ">48h"}
+	extendedHorizonBinNames = [8]string{"0-6h", "6-12h", "12-24h", "24-36h", "36-48h", "48-96h", "96-168h", ">168h"}
+)
+
 // Standard 6 horizon bin names
 var DefaultHorizonBins = []string{"0-6h", "6-12h", "12-24h", "24-36h", "36-48h", ">48h"}
 
@@ -237,6 +243,9 @@ var ExtendedHorizonBins = []string{"0-6h", "6-12h", "12-24h", "24-36h", "36-48h"
 // HorizonBinForLeadTime returns the 0-indexed bin (0 to 5) for a given lead time in hours.
 // Boundaries: [0, 6), [6, 12), [12, 24), [24, 36), [36, 48), [48, inf).
 func HorizonBinForLeadTime(leadHours float64) int {
+	if math.IsNaN(leadHours) || leadHours <= 0 {
+		return 0
+	}
 	switch {
 	case leadHours < 6:
 		return 0
@@ -250,6 +259,30 @@ func HorizonBinForLeadTime(leadHours float64) int {
 		return 4
 	default:
 		return 5
+	}
+}
+
+func horizonBinForExtendedLeadTime(leadHours float64) int {
+	if math.IsNaN(leadHours) || leadHours <= 0 {
+		return 0
+	}
+	switch {
+	case leadHours < 6:
+		return 0
+	case leadHours < 12:
+		return 1
+	case leadHours < 24:
+		return 2
+	case leadHours < 36:
+		return 3
+	case leadHours < 48:
+		return 4
+	case leadHours < 96:
+		return 5
+	case leadHours < 168:
+		return 6
+	default:
+		return 7
 	}
 }
 
@@ -274,28 +307,11 @@ func HorizonBinForLeadTimeWithBins(leadHours float64, bins []string) int {
 	if len(bins) == 0 {
 		return HorizonBinForLeadTime(leadHours)
 	}
-	if len(bins) == 6 && bins[5] == ">48h" {
+	if slices.Equal(bins, defaultHorizonBinNames[:]) {
 		return HorizonBinForLeadTime(leadHours)
 	}
-	if len(bins) == 8 && bins[7] == ">168h" {
-		switch {
-		case leadHours < 6:
-			return 0
-		case leadHours < 12:
-			return 1
-		case leadHours < 24:
-			return 2
-		case leadHours < 36:
-			return 3
-		case leadHours < 48:
-			return 4
-		case leadHours < 96:
-			return 5
-		case leadHours < 168:
-			return 6
-		default:
-			return 7
-		}
+	if slices.Equal(bins, extendedHorizonBinNames[:]) {
+		return horizonBinForExtendedLeadTime(leadHours)
 	}
 	for i := 0; i < len(bins)-1; i++ {
 		threshold, err := parseBinUpperBound(bins[i])

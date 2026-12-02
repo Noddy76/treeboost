@@ -115,6 +115,156 @@ func TestHorizonBinForLeadTimeWithBins(t *testing.T) {
 	}
 }
 
+func TestHorizonBinForLeadTime_SpecialFloats(t *testing.T) {
+	testCases := []struct {
+		name      string
+		leadHours float64
+		wantBin   int
+		wantExt   int
+	}{
+		{"NaN", math.NaN(), 0, 0},
+		{"NegInf", math.Inf(-1), 0, 0},
+		{"PosInf", math.Inf(1), 5, 7},
+		{"NegZero", math.Copysign(0, -1), 0, 0},
+	}
+
+	for _, tc := range testCases {
+		if got := HorizonBinForLeadTime(tc.leadHours); got != tc.wantBin {
+			t.Errorf("HorizonBinForLeadTime(%s) = %d, want %d", tc.name, got, tc.wantBin)
+		}
+		if got := horizonBinForExtendedLeadTime(tc.leadHours); got != tc.wantExt {
+			t.Errorf("horizonBinForExtendedLeadTime(%s) = %d, want %d", tc.name, got, tc.wantExt)
+		}
+	}
+}
+
+func TestHorizonBinForLeadTimeWithBins_CustomSixAndEightBins(t *testing.T) {
+	// Custom 6-bin slice ending in ">48h" must NOT hit the DefaultHorizonBins fast path.
+	custom6 := []string{"0-1h", "1-3h", "3-6h", "6-12h", "12-48h", ">48h"}
+	custom6Cases := []struct {
+		leadHours float64
+		wantBin   int
+	}{
+		{math.NaN(), 0},
+		{math.Inf(-1), 0},
+		{math.Copysign(0, -1), 0},
+		{0.0, 0},
+		{0.5, 0},
+		{1.0, 1},
+		{2.0, 1},
+		{3.0, 2},
+		{5.99, 2},
+		{6.0, 3},
+		{11.99, 3},
+		{12.0, 4},
+		{24.0, 4},
+		{47.99, 4},
+		{48.0, 5},
+		{100.0, 5},
+		{math.Inf(1), 5},
+	}
+	for _, tc := range custom6Cases {
+		got := HorizonBinForLeadTimeWithBins(tc.leadHours, custom6)
+		if got != tc.wantBin {
+			t.Errorf("HorizonBinForLeadTimeWithBins(%v, custom6) = %d, want %d", tc.leadHours, got, tc.wantBin)
+		}
+	}
+
+	// Custom 8-bin slice ending in ">168h" must NOT hit the ExtendedHorizonBins fast path.
+	custom8 := []string{"0-1h", "1-2h", "2-4h", "4-8h", "8-24h", "24-72h", "72-168h", ">168h"}
+	custom8Cases := []struct {
+		leadHours float64
+		wantBin   int
+	}{
+		{math.NaN(), 0},
+		{math.Inf(-1), 0},
+		{math.Copysign(0, -1), 0},
+		{0.0, 0},
+		{0.5, 0},
+		{1.0, 1},
+		{1.5, 1},
+		{2.0, 2},
+		{3.5, 2},
+		{4.0, 3},
+		{7.5, 3},
+		{8.0, 4},
+		{23.5, 4},
+		{24.0, 5},
+		{71.5, 5},
+		{72.0, 6},
+		{167.5, 6},
+		{168.0, 7},
+		{300.0, 7},
+		{math.Inf(1), 7},
+	}
+	for _, tc := range custom8Cases {
+		got := HorizonBinForLeadTimeWithBins(tc.leadHours, custom8)
+		if got != tc.wantBin {
+			t.Errorf("HorizonBinForLeadTimeWithBins(%v, custom8) = %d, want %d", tc.leadHours, got, tc.wantBin)
+		}
+	}
+
+	// Special floats on DefaultHorizonBins and ExtendedHorizonBins.
+	specialDefault := []struct {
+		name      string
+		leadHours float64
+		wantDef   int
+		wantExt   int
+	}{
+		{"NaN", math.NaN(), 0, 0},
+		{"NegInf", math.Inf(-1), 0, 0},
+		{"NegZero", math.Copysign(0, -1), 0, 0},
+		{"PosInf", math.Inf(1), 5, 7},
+	}
+	for _, tc := range specialDefault {
+		if got := HorizonBinForLeadTimeWithBins(tc.leadHours, DefaultHorizonBins); got != tc.wantDef {
+			t.Errorf("HorizonBinForLeadTimeWithBins(%s, DefaultHorizonBins) = %d, want %d", tc.name, got, tc.wantDef)
+		}
+		if got := HorizonBinForLeadTimeWithBins(tc.leadHours, ExtendedHorizonBins); got != tc.wantExt {
+			t.Errorf("HorizonBinForLeadTimeWithBins(%s, ExtendedHorizonBins) = %d, want %d", tc.name, got, tc.wantExt)
+		}
+	}
+}
+
+func TestHorizonBinForLeadTimeWithBins_MutationResistance(t *testing.T) {
+	// Intentionally sequential (no t.Parallel) because this test temporarily mutates
+	// exported package-level slice elements and restores them via defer.
+	origDefault0 := DefaultHorizonBins[0]
+	origExtended0 := ExtendedHorizonBins[0]
+	defer func() {
+		DefaultHorizonBins[0] = origDefault0
+		ExtendedHorizonBins[0] = origExtended0
+	}()
+
+	DefaultHorizonBins[0] = "0-1h"
+	ExtendedHorizonBins[0] = "0-1h"
+
+	// Mutated exported slices must no longer trigger the hardcoded fast path.
+	if got := HorizonBinForLeadTimeWithBins(2.0, DefaultHorizonBins); got != 1 {
+		t.Errorf("mutated DefaultHorizonBins(2.0) = %d, want 1", got)
+	}
+	if got := HorizonBinForLeadTimeWithBins(2.0, ExtendedHorizonBins); got != 1 {
+		t.Errorf("mutated ExtendedHorizonBins(2.0) = %d, want 1", got)
+	}
+
+	// Unmutated copies with the standard bin names must still match the immutable internal fast paths.
+	freshDefault := []string{"0-6h", "6-12h", "12-24h", "24-36h", "36-48h", ">48h"}
+	if got := HorizonBinForLeadTimeWithBins(2.0, freshDefault); got != 0 {
+		t.Errorf("freshDefault(2.0) = %d, want 0", got)
+	}
+	if got := HorizonBinForLeadTimeWithBins(2.0, nil); got != 0 {
+		t.Errorf("nil bins(2.0) = %d, want 0", got)
+	}
+
+	freshExtended := []string{"0-6h", "6-12h", "12-24h", "24-36h", "36-48h", "48-96h", "96-168h", ">168h"}
+	if got := HorizonBinForLeadTimeWithBins(2.0, freshExtended); got != 0 {
+		t.Errorf("freshExtended(2.0) = %d, want 0", got)
+	}
+	if got := HorizonBinForLeadTimeWithBins(100.0, freshExtended); got != 6 {
+		t.Errorf("freshExtended(100.0) = %d, want 6", got)
+	}
+}
+
 func TestModel_PredictInterval(t *testing.T) {
 	// Case 1: Positive prices with standard offsets
 	modelPos := &Model{
