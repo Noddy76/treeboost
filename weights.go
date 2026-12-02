@@ -60,17 +60,18 @@ func ComputeSampleWeightsWithConfig(Y []float64, cfg WeightConfig) []float64 {
 		cfg.NegativeMultiplier = 1.0
 	}
 
-	var sum float64
+	mean := 0.0
 	var finiteCount int
 	for _, val := range Y {
 		if !math.IsNaN(val) && !math.IsInf(val, 0) {
-			sum += val
 			finiteCount++
+			k := float64(finiteCount)
+			if diff := val - mean; math.IsInf(diff, 0) {
+				mean += val/k - mean/k
+			} else {
+				mean += diff / k
+			}
 		}
-	}
-	mean := 0.0
-	if finiteCount > 0 {
-		mean = sum / float64(finiteCount)
 	}
 
 	weights := make([]float64, len(Y))
@@ -79,13 +80,22 @@ func ComputeSampleWeightsWithConfig(Y []float64, cfg WeightConfig) []float64 {
 			weights[i] = cfg.MinWeight
 			continue
 		}
-		diff := math.Abs(y - mean)
-		arg := diff + cfg.Offset
-		if arg <= 0.0 || math.IsNaN(arg) || math.IsInf(arg, 0) {
+		var logArg float64
+		arg := math.Abs(y-mean) + cfg.Offset
+		if math.IsInf(arg, 0) {
+			halfArg := math.Abs(y*0.5-mean*0.5) + cfg.Offset*0.5
+			if halfArg <= 0.0 || math.IsNaN(halfArg) || math.IsInf(halfArg, 0) {
+				weights[i] = cfg.MinWeight
+				continue
+			}
+			logArg = math.Log10(halfArg) + math.Log10(2.0)
+		} else if arg <= 0.0 || math.IsNaN(arg) {
 			weights[i] = cfg.MinWeight
 			continue
+		} else {
+			logArg = math.Log10(arg)
 		}
-		w := cfg.Multiplier*math.Log10(arg) - cfg.Subtrahend
+		w := cfg.Multiplier*logArg - cfg.Subtrahend
 		w = math.Round(w)
 		if math.IsNaN(w) || math.IsInf(w, 0) || w < cfg.MinWeight {
 			w = cfg.MinWeight

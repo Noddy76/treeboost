@@ -79,6 +79,57 @@ func TestComputeSampleWeightsWithConfig(t *testing.T) {
 	}
 }
 
+func TestComputeSampleWeights_OverflowSafeExtremeTargets(t *testing.T) {
+	cfg := DefaultWeightConfig()
+
+	// 1. [1e308, 1e308, 0.0]: naive sum overflows to +Inf, collapsing 0.0 weight to MinWeight.
+	// With overflow-safe Welford mean (~6.67e307), 0.0 is far from the mean and gets a high finite weight.
+	w1 := ComputeSampleWeightsWithConfig([]float64{1e308, 1e308, 0.0}, cfg)
+	if len(w1) != 3 {
+		t.Fatalf("expected 3 weights, got %d", len(w1))
+	}
+	for i, w := range w1 {
+		if math.IsNaN(w) || math.IsInf(w, 0) {
+			t.Fatalf("case 1: weight[%d] is non-finite: %v", i, w)
+		}
+	}
+	if w1[2] <= cfg.MinWeight {
+		t.Fatalf("case 1: expected 0.0 outlier weight > cfg.MinWeight (%v), got %v", cfg.MinWeight, w1[2])
+	}
+
+	// 2. [-1e308, +1e308]: exact Welford mean is 0.0; both samples are equidistant (1e308) from mean.
+	w2 := ComputeSampleWeightsWithConfig([]float64{-1e308, 1e308}, cfg)
+	if len(w2) != 2 {
+		t.Fatalf("expected 2 weights, got %d", len(w2))
+	}
+	for i, w := range w2 {
+		if math.IsNaN(w) || math.IsInf(w, 0) || w <= cfg.MinWeight {
+			t.Fatalf("case 2: expected finite weight > %v at index %d, got %v", cfg.MinWeight, i, w)
+		}
+	}
+	if w2[0] != w2[1] {
+		t.Fatalf("case 2: expected symmetric weights around mean 0.0, got %v vs %v", w2[0], w2[1])
+	}
+
+	// 3. [-1e308, -1e308, -1e308, +1e308] and [-1.5e308, -1.5e308, -1.5e308, +1.5e308]:
+	// Both must produce finite high outlier weights for the positive outlier, including when |y-mean| overflows +Inf.
+	for _, scale := range []float64{1e308, 1.5e308} {
+		w3 := ComputeSampleWeightsWithConfig([]float64{-scale, -scale, -scale, scale}, cfg)
+		if len(w3) != 4 {
+			t.Fatalf("scale=%g: expected 4 weights, got %d", scale, len(w3))
+		}
+		for i, w := range w3 {
+			if math.IsNaN(w) || math.IsInf(w, 0) {
+				t.Fatalf("scale=%g: weight[%d] is non-finite: %v", scale, i, w)
+			}
+		}
+		if w3[3] <= cfg.MinWeight || w3[3] <= w3[0] {
+			t.Fatalf("scale=%g: expected finite high outlier weight for +%g (> %v and > %v), got %v",
+				scale, scale, cfg.MinWeight, w3[0], w3[3])
+		}
+	}
+}
+
 // FuzzComputeSampleWeights fuzzes sample weight calculation under arbitrary targets and configurations.
 func FuzzComputeSampleWeights(f *testing.F) {
 	f.Add(float64(10.0), float64(5.0), float64(4.0), float64(1.0), float64(1.0), float64(50.0))
