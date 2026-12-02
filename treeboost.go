@@ -322,18 +322,83 @@ func HorizonBinForLeadTimeWithBins(leadHours float64, bins []string) int {
 	return len(bins) - 1
 }
 
-// PredictInterval evaluates the model and applies empirical horizon residual offsets,
-// returning (P10, P50, P90). Unconditionally guarantees P10 <= P50 <= P90 under all conditions
-// (including negative targets) by clamping raw offsets.
-func (m *Model) PredictInterval(features []float64, leadHours float64) (p10, p50, p90 float64) {
-	if m == nil {
-		return 0.0, 0.0, 0.0
+type horizonBinMode uint8
+
+const (
+	horizonBinModeDefault horizonBinMode = iota
+	horizonBinModeExtended
+	horizonBinModeCustom
+)
+
+// horizonBinResolver pre-parses custom horizon bin boundaries once for zero-parse batch resolution.
+// Nil, empty, DefaultHorizonBins, and ExtendedHorizonBins construct with zero heap allocations.
+type horizonBinResolver struct {
+	mode       horizonBinMode
+	lastBin    int
+	thresholds []float64
+}
+
+func newHorizonBinResolver(bins []string) horizonBinResolver {
+	if len(bins) == 0 || slices.Equal(bins, defaultHorizonBinNames[:]) {
+		return horizonBinResolver{mode: horizonBinModeDefault, lastBin: len(defaultHorizonBinNames) - 1}
 	}
-	p50 = m.Predict(features)
+	if slices.Equal(bins, extendedHorizonBinNames[:]) {
+		return horizonBinResolver{mode: horizonBinModeExtended, lastBin: len(extendedHorizonBinNames) - 1}
+	}
+	r := horizonBinResolver{
+		mode:    horizonBinModeCustom,
+		lastBin: len(bins) - 1,
+	}
+	if len(bins) > 1 {
+		r.thresholds = make([]float64, len(bins)-1)
+		for i := 0; i < len(bins)-1; i++ {
+			threshold, err := parseBinUpperBound(bins[i])
+			if err != nil {
+				r.thresholds[i] = math.NaN()
+			} else {
+				r.thresholds[i] = threshold
+			}
+		}
+	}
+	return r
+}
+
+func (r horizonBinResolver) resolve(leadHours float64) int {
+	if math.IsNaN(leadHours) || leadHours <= 0 {
+		return 0
+	}
+	switch r.mode {
+	case horizonBinModeDefault:
+		return HorizonBinForLeadTime(leadHours)
+	case horizonBinModeExtended:
+		return horizonBinForExtendedLeadTime(leadHours)
+	default:
+		for i, threshold := range r.thresholds {
+			if leadHours < threshold {
+				return i
+			}
+		}
+		return r.lastBin
+	}
+}
+
+func clampFinite(v float64) float64 {
+	if math.IsInf(v, 1) {
+		return math.MaxFloat64
+	}
+	if math.IsInf(v, -1) {
+		return -math.MaxFloat64
+	}
+	return v
+}
+
+func (m *Model) applyIntervalOffsets(p50 float64, bin int) (p10, p50Out, p90 float64) {
 	if math.IsNaN(p50) || math.IsInf(p50, 0) {
 		p50 = 0.0
 	}
-	bin := HorizonBinForLeadTimeWithBins(leadHours, m.HorizonBins)
+	if bin < 0 {
+		bin = 0
+	}
 
 	var off10, off90 float64
 	if len(m.P10Offsets) > 0 {
@@ -358,9 +423,23 @@ func (m *Model) PredictInterval(features []float64, leadHours float64) (p10, p50
 		off90 = 0.0
 	}
 
-	p10 = math.Min(p50+off10, p50)
-	p90 = math.Max(p50+off90, p50)
+	rawP10 := clampFinite(p50 + off10)
+	rawP90 := clampFinite(p50 + off90)
+	p10 = math.Min(rawP10, p50)
+	p90 = math.Max(rawP90, p50)
 	return p10, p50, p90
+}
+
+// PredictInterval evaluates the model and applies empirical horizon residual offsets,
+// returning (P10, P50, P90). Unconditionally guarantees P10 <= P50 <= P90 under all conditions
+// (including negative targets) by clamping raw offsets.
+func (m *Model) PredictInterval(features []float64, leadHours float64) (p10, p50, p90 float64) {
+	if m == nil {
+		return 0.0, 0.0, 0.0
+	}
+	p50 = m.Predict(features)
+	bin := HorizonBinForLeadTimeWithBins(leadHours, m.HorizonBins)
+	return m.applyIntervalOffsets(p50, bin)
 }
 
 // PredictBatchInterval evaluates batch feature vectors with corresponding lead times.
@@ -372,37 +451,11 @@ func (m *Model) PredictBatchInterval(flatFeatures []float64, leadHours []float64
 	p50s := m.PredictBatch(flatFeatures, nSamples)
 	p10s := make([]float64, nSamples)
 	p90s := make([]float64, nSamples)
+	resolver := newHorizonBinResolver(m.HorizonBins)
 
 	for i := 0; i < nSamples; i++ {
-		if math.IsNaN(p50s[i]) || math.IsInf(p50s[i], 0) {
-			p50s[i] = 0.0
-		}
-		bin := HorizonBinForLeadTimeWithBins(leadHours[i], m.HorizonBins)
-		var off10, off90 float64
-		if len(m.P10Offsets) > 0 {
-			idx := bin
-			if idx >= len(m.P10Offsets) {
-				idx = len(m.P10Offsets) - 1
-			}
-			off10 = m.P10Offsets[idx]
-		}
-		if len(m.P90Offsets) > 0 {
-			idx := bin
-			if idx >= len(m.P90Offsets) {
-				idx = len(m.P90Offsets) - 1
-			}
-			off90 = m.P90Offsets[idx]
-		}
-
-		if math.IsNaN(off10) || math.IsInf(off10, 0) {
-			off10 = 0.0
-		}
-		if math.IsNaN(off90) || math.IsInf(off90, 0) {
-			off90 = 0.0
-		}
-
-		p10s[i] = math.Min(p50s[i]+off10, p50s[i])
-		p90s[i] = math.Max(p50s[i]+off90, p50s[i])
+		bin := resolver.resolve(leadHours[i])
+		p10s[i], p50s[i], p90s[i] = m.applyIntervalOffsets(p50s[i], bin)
 	}
 	return p10s, p50s, p90s
 }

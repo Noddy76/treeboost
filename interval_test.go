@@ -521,3 +521,120 @@ func FuzzHorizonBinAndIntervalPrediction(f *testing.F) {
 		}
 	})
 }
+
+func TestP2_4_IntervalOverflowMalformedBinsAndBatchHygiene(t *testing.T) {
+	// 1. Overflow clamping on 1e308 bounds (must stay finite and preserve p10 <= p50 <= p90).
+	mPosOverflow := &Model{
+		BaseValue:   1e308,
+		HorizonBins: DefaultHorizonBins,
+		P10Offsets:  []float64{-1e307},
+		P90Offsets:  []float64{1e308},
+	}
+	p10, p50, p90 := mPosOverflow.PredictInterval([]float64{1.0}, 2.0)
+	if math.IsNaN(p10) || math.IsInf(p10, 0) || math.IsNaN(p50) || math.IsInf(p50, 0) || math.IsNaN(p90) || math.IsInf(p90, 0) {
+		t.Fatalf("positive overflow produced non-finite interval: (%v, %v, %v)", p10, p50, p90)
+	}
+	if !(p10 <= p50 && p50 <= p90) || p90 != math.MaxFloat64 {
+		t.Fatalf("unexpected positive overflow interval: (%v, %v, %v)", p10, p50, p90)
+	}
+	bp10, bp50, bp90 := mPosOverflow.PredictBatchInterval([]float64{1.0}, []float64{2.0})
+	if bp10[0] != p10 || bp50[0] != p50 || bp90[0] != p90 {
+		t.Fatalf("batch vs single positive overflow mismatch: batch=(%v,%v,%v) single=(%v,%v,%v)",
+			bp10[0], bp50[0], bp90[0], p10, p50, p90)
+	}
+
+	mNegOverflow := &Model{
+		BaseValue:   -1e308,
+		HorizonBins: DefaultHorizonBins,
+		P10Offsets:  []float64{-1e308},
+		P90Offsets:  []float64{1e307},
+	}
+	np10, np50, np90 := mNegOverflow.PredictInterval([]float64{1.0}, math.NaN())
+	if math.IsNaN(np10) || math.IsInf(np10, 0) || !(np10 <= np50 && np50 <= np90) || np10 != -math.MaxFloat64 {
+		t.Fatalf("unexpected negative overflow interval: (%v, %v, %v)", np10, np50, np90)
+	}
+
+	// 2. Malformed custom bins + NaN/Inf/-0.0 leadHours parity between HorizonBinForLeadTimeWithBins,
+	// horizonBinResolver, PredictInterval, and PredictBatchInterval.
+	binSets := [][]string{
+		nil,
+		{},
+		DefaultHorizonBins,
+		ExtendedHorizonBins,
+		{">48h"},
+		{"invalid", "0-12h", "bad-range", "12-48h", ">48h"},
+		{"0-NaNh", "0-6h", ">6h"},
+		{">10h", "10-20h", ">20h"},
+	}
+	leads := []float64{math.NaN(), math.Inf(-1), math.Copysign(0, -1), 0.0, 3.0, 6.0, 12.0, 30.0, 60.0, 200.0, math.Inf(1)}
+
+	for _, bins := range binSets {
+		resolver := newHorizonBinResolver(bins)
+		m := &Model{
+			BaseValue:   25.0,
+			HorizonBins: bins,
+			P10Offsets:  []float64{-1, -2, -3, -4, -5, -6, -7, -8},
+			P90Offsets:  []float64{1, 2, 3, 4, 5, 6, 7, 8},
+		}
+		flat := make([]float64, len(leads))
+		for i := range leads {
+			flat[i] = float64(i)
+		}
+		b10, b50, b90 := m.PredictBatchInterval(flat, leads)
+		for i, h := range leads {
+			wantBin := HorizonBinForLeadTimeWithBins(h, bins)
+			gotBin := resolver.resolve(h)
+			if gotBin != wantBin {
+				t.Errorf("bins=%v lead=%v: resolver=%d want=%d", bins, h, gotBin, wantBin)
+			}
+			s10, s50, s90 := m.PredictInterval([]float64{float64(i)}, h)
+			if b10[i] != s10 || b50[i] != s50 || b90[i] != s90 {
+				t.Errorf("bins=%v lead=%v: batch=(%v,%v,%v) != single=(%v,%v,%v)",
+					bins, h, b10[i], b50[i], b90[i], s10, s50, s90)
+			}
+		}
+	}
+
+	// 3. Zero-alloc resolver construction for nil/default/extended bins and O(1)-alloc custom batch resolution.
+	for _, tc := range []struct {
+		name string
+		bins []string
+	}{
+		{"nil", nil},
+		{"default", DefaultHorizonBins},
+		{"extended", ExtendedHorizonBins},
+	} {
+		allocs := testing.AllocsPerRun(100, func() {
+			r := newHorizonBinResolver(tc.bins)
+			if r.resolve(12.0) < 0 {
+				t.Fatal("negative bin")
+			}
+		})
+		if allocs != 0 {
+			t.Errorf("newHorizonBinResolver(%s) allocated %v allocs/op, want 0", tc.name, allocs)
+		}
+	}
+
+	customModel := &Model{
+		BaseValue:   10.0,
+		HorizonBins: []string{"0-1h", "1-3h", "3-6h", "6-12h", "12-48h", ">48h"},
+		P10Offsets:  []float64{-1, -2, -3, -4, -5, -6},
+		P90Offsets:  []float64{1, 2, 3, 4, 5, 6},
+	}
+	smallFlat := make([]float64, 10)
+	smallLeads := make([]float64, 10)
+	largeFlat := make([]float64, 1000)
+	largeLeads := make([]float64, 1000)
+	for i := range largeLeads {
+		largeLeads[i] = float64(i % 60)
+	}
+	allocsSmall := testing.AllocsPerRun(50, func() {
+		customModel.PredictBatchInterval(smallFlat, smallLeads)
+	})
+	allocsLarge := testing.AllocsPerRun(50, func() {
+		customModel.PredictBatchInterval(largeFlat, largeLeads)
+	})
+	if allocsSmall != allocsLarge {
+		t.Errorf("PredictBatchInterval allocations scaled with batch size: N=10 (%v) vs N=1000 (%v)", allocsSmall, allocsLarge)
+	}
+}
