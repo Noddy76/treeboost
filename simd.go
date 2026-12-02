@@ -21,39 +21,6 @@ var (
 	hasAVX512 = cpu.X86.HasAVX512 && cpu.X86.HasAVX512F && cpu.X86.HasAVX512DQ
 )
 
-func computeWeightedSumScalar(W []float64, Y []float64, indices []int) (float64, float64) {
-	var sumW, sumWY float64
-	for _, idx := range indices {
-		w := W[idx]
-		sumW += w
-		sumWY += w * Y[idx]
-	}
-	return sumW, sumWY
-}
-
-func computeWeightedSum(W []float64, Y []float64, indices []int) (float64, float64) {
-	if len(W) == 0 || len(Y) == 0 || len(indices) == 0 {
-		return 0.0, 0.0
-	}
-	if hasAVX2 && len(indices) >= 16 && len(indices) <= 2048 {
-		maxIdx := len(W)
-		if len(Y) < maxIdx {
-			maxIdx = len(Y)
-		}
-		inBounds := true
-		for _, idx := range indices {
-			if idx < 0 || idx >= maxIdx {
-				inBounds = false
-				break
-			}
-		}
-		if inBounds {
-			return computeWeightedSumAVX2(W, Y, indices)
-		}
-	}
-	return computeWeightedSumScalar(W, Y, indices)
-}
-
 func computeWeightedSumContiguousScalar(W []float64, Y []float64) (float64, float64) {
 	n := len(W)
 	if len(Y) < n {

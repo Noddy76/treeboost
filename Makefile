@@ -52,6 +52,7 @@ generate:
 
 vet:
 	go vet ./...
+	(cd cmd/gen_simd && go mod verify && go vet ./...)
 
 clean:
 	go clean -cache -testcache

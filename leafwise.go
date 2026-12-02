@@ -164,11 +164,8 @@ func buildLeafwiseTree(ctx *treeBuildContext, maxDepth, maxLeaves, minChildSampl
 	}
 
 	var sumW, sumWY float64
-	for i := 0; i < data.NumSamples; i++ {
-		w := data.Weights[i]
-		y := data.Targets[i]
-		sumW += w
-		sumWY += w * y
+	if data.NumSamples > 0 {
+		sumW, sumWY = computeWeightedSumContiguous(data.Weights[:data.NumSamples], data.Targets[:data.NumSamples])
 	}
 
 	meanRoot := 0.0

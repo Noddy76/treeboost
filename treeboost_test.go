@@ -293,37 +293,6 @@ func TestScaleTreeLeaves(t *testing.T) {
 	}
 }
 
-func TestComputeWeightedError(t *testing.T) {
-	Y := []float64{2.0, 4.0, 6.0}
-	W := []float64{1.0, 1.0, 1.0}
-	indices := []int{0, 1, 2}
-
-	errSq, mean, sumW := computeWeightedError(Y, W, indices)
-	if sumW != 3.0 {
-		t.Errorf("Expected sumW == 3.0, got %f", sumW)
-	}
-	if math.Abs(mean-4.0) > 1e-6 {
-		t.Errorf("Expected mean == 4.0, got %f", mean)
-	}
-	// diffs: -2, 0, 2 => errorSq = 4 + 0 + 4 = 8.0
-	if math.Abs(errSq-8.0) > 1e-6 {
-		t.Errorf("Expected errorSq == 8.0, got %f", errSq)
-	}
-
-	// Empty indices case
-	errSqEmpty, meanEmpty, sumWEmpty := computeWeightedError(Y, W, nil)
-	if errSqEmpty != 0.0 || meanEmpty != 0.0 || sumWEmpty != 0.0 {
-		t.Errorf("Expected zeros for empty indices")
-	}
-
-	// Zero weights case
-	WZero := []float64{0.0, 0.0, 0.0}
-	_, _, sumWZero := computeWeightedError(Y, WZero, indices)
-	if sumWZero != 0.0 {
-		t.Errorf("Expected sumW == 0.0 for zero weights")
-	}
-}
-
 func TestModelPredictOptions(t *testing.T) {
 	// LearningRate == 0.0 defaults to 1.0
 	modelZeroLR := &Model{
@@ -430,51 +399,6 @@ func BenchmarkGBDTPredict(b *testing.B) {
 	}
 }
 
-func TestComputeWeightedSum_Parity(t *testing.T) {
-	testSizes := []int{0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 127, 256, 1024}
-	for _, n := range testSizes {
-		W := make([]float64, n)
-		Y := make([]float64, n)
-		indices := make([]int, n)
-
-		for i := 0; i < n; i++ {
-			W[i] = float64(i+1) * 0.5
-			Y[i] = float64((i*17)%31) - 15.0
-			indices[i] = i
-		}
-
-		sumWScalar, sumWYScalar := computeWeightedSumScalar(W, Y, indices)
-		sumWDisp, sumWYDisp := computeWeightedSum(W, Y, indices)
-
-		if math.Abs(sumWScalar-sumWDisp) > 1e-5 {
-			t.Errorf("size %d sumW mismatch: scalar %f, dispatch %f", n, sumWScalar, sumWDisp)
-		}
-		if math.Abs(sumWYScalar-sumWYDisp) > 1e-5 {
-			t.Errorf("size %d sumWY mismatch: scalar %f, dispatch %f", n, sumWYScalar, sumWYDisp)
-		}
-
-		if hasAVX2 && n >= 16 {
-			sumWAVX2, sumWYAVX2 := computeWeightedSumAVX2(W, Y, indices)
-			if math.Abs(sumWScalar-sumWAVX2) > 1e-5 {
-				t.Errorf("size %d sumW mismatch: scalar %f, AVX2 %f", n, sumWScalar, sumWAVX2)
-			}
-			if math.Abs(sumWYScalar-sumWYAVX2) > 1e-5 {
-				t.Errorf("size %d sumWY mismatch: scalar %f, AVX2 %f", n, sumWYScalar, sumWYAVX2)
-			}
-		}
-
-		if hasAVX512 {
-			sumWAVX512, sumWYAVX512 := computeWeightedSumAVX512(W, Y, indices)
-			if math.Abs(sumWScalar-sumWAVX512) > 1e-5 {
-				t.Errorf("size %d sumW mismatch: scalar %f, AVX-512 %f", n, sumWScalar, sumWAVX512)
-			}
-			if math.Abs(sumWYScalar-sumWYAVX512) > 1e-5 {
-				t.Errorf("size %d sumWY mismatch: scalar %f, AVX-512 %f", n, sumWYScalar, sumWYAVX512)
-			}
-		}
-	}
-}
-
 func TestContiguousWeightedSum_Parity(t *testing.T) {
 	testSizes := []int{0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 127, 256, 1024}
 	for _, n := range testSizes {
@@ -570,25 +494,7 @@ func TestSimulatedCPUEnvironments(t *testing.T) {
 				}
 			}
 
-			// 2. Check Indirect Weighted Sum
-			for _, n := range testSizes {
-				W := make([]float64, n)
-				Y := make([]float64, n)
-				indices := make([]int, n)
-				for i := 0; i < n; i++ {
-					W[i] = float64(i+1) * 0.5
-					Y[i] = float64((i*17)%31) - 15.0
-					indices[i] = i
-				}
-				sumWScalar, sumWYScalar := computeWeightedSumScalar(W, Y, indices)
-				sumWDisp, sumWYDisp := computeWeightedSum(W, Y, indices)
-				if math.Abs(sumWScalar-sumWDisp) > 1e-5 || math.Abs(sumWYScalar-sumWYDisp) > 1e-5 {
-					t.Fatalf("[%s] Size %d indirect mismatch: scalar=(%f, %f), disp=(%f, %f)",
-						tc.name, n, sumWScalar, sumWYScalar, sumWDisp, sumWYDisp)
-				}
-			}
-
-			// 3. Check Full Ensemble Training in this mode
+			// 2. Check Full Ensemble Training in this mode
 			X := []FeatureVector{
 				{Values: []float64{1.0, 10.0}},
 				{Values: []float64{2.0, 20.0}},
@@ -683,81 +589,185 @@ func BenchmarkWeightedSumContiguousScalar(b *testing.B) {
 	}
 }
 
-func BenchmarkWeightedSumIndirect(b *testing.B) {
-	n := 1024
-	W := make([]float64, n)
-	Y := make([]float64, n)
-	indices := make([]int, n)
-	for i := 0; i < n; i++ {
-		W[i] = float64(i+1) * 0.5
-		Y[i] = float64((i*17)%31) - 15.0
-		indices[i] = i
+func TestContiguousWeightedSum_EdgeCasesAndMismatchedLengths(t *testing.T) {
+	checkPair := func(label string, W, Y []float64, relTol, absTol float64) {
+		t.Helper()
+		wantW, wantWY := computeWeightedSumContiguousScalar(W, Y)
+		var sumAbsW, sumAbsWY float64
+		n := len(W)
+		if len(Y) < n {
+			n = len(Y)
+		}
+		for i := 0; i < n; i++ {
+			sumAbsW += math.Abs(W[i])
+			sumAbsWY += math.Abs(W[i] * Y[i])
+		}
+		scaleW := math.Max(sumAbsW, 1.0)
+		scaleWY := math.Max(sumAbsWY, 1.0)
+
+		assertClose := func(kernel string, gotW, gotWY float64) {
+			t.Helper()
+			if math.IsNaN(gotW) != math.IsNaN(wantW) || math.IsNaN(gotWY) != math.IsNaN(wantWY) {
+				t.Fatalf("%s [%s]: NaN mismatch got=(%v,%v) want=(%v,%v)", label, kernel, gotW, gotWY, wantW, wantWY)
+			}
+			if !math.IsNaN(wantW) {
+				if diff := math.Abs(gotW - wantW); diff > absTol && diff/scaleW > relTol {
+					t.Fatalf("%s [%s]: sumW mismatch got=%e want=%e diff=%e", label, kernel, gotW, wantW, diff)
+				}
+			}
+			if !math.IsNaN(wantWY) {
+				if diff := math.Abs(gotWY - wantWY); diff > absTol && diff/scaleWY > relTol {
+					t.Fatalf("%s [%s]: sumWY mismatch got=%e want=%e diff=%e", label, kernel, gotWY, wantWY, diff)
+				}
+			}
+		}
+
+		gotW, gotWY := computeWeightedSumContiguous(W, Y)
+		assertClose("dispatch", gotW, gotWY)
+		if hasAVX2 {
+			gotW2, gotWY2 := computeWeightedSumContiguousAVX2(W, Y)
+			assertClose("AVX2", gotW2, gotWY2)
+		}
+		if hasAVX512 {
+			gotW512, gotWY512 := computeWeightedSumContiguousAVX512(W, Y)
+			assertClose("AVX512", gotW512, gotWY512)
+		}
 	}
 
-	b.ResetTimer()
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		_, _ = computeWeightedSum(W, Y, indices)
+	// 1. Exhaustive tail lengths 0..65.
+	for n := 0; n <= 65; n++ {
+		W := make([]float64, n)
+		Y := make([]float64, n)
+		for i := 0; i < n; i++ {
+			W[i] = float64(i+1)*0.125 + 0.0625
+			Y[i] = float64((i*29)%53) - 26.5
+		}
+		checkPair("tail_exact", W, Y, 1e-12, 1e-12)
 	}
+
+	// 2. Mismatched lengths: len(W) < len(Y) and len(W) > len(Y), including 0-length partners.
+	mismatchPairs := [][2]int{
+		{0, 17}, {17, 0}, {1, 25}, {25, 1}, {7, 32}, {32, 7},
+		{8, 19}, {19, 8}, {13, 40}, {40, 13}, {16, 33}, {33, 16}, {65, 29}, {29, 65},
+	}
+	for _, p := range mismatchPairs {
+		W := make([]float64, p[0])
+		Y := make([]float64, p[1])
+		for i := range W {
+			W[i] = float64(i+1) * 0.5
+		}
+		for i := range Y {
+			Y[i] = float64(i)*1.25 - 7.0
+		}
+		// Place poison values beyond min(len(W), len(Y)) to catch any over-read.
+		minLen := p[0]
+		if p[1] < minLen {
+			minLen = p[1]
+		}
+		for i := minLen; i < len(W); i++ {
+			W[i] = math.NaN()
+		}
+		for i := minLen; i < len(Y); i++ {
+			Y[i] = math.NaN()
+		}
+		checkPair("mismatch", W, Y, 1e-12, 1e-12)
+	}
+
+	// 3. Negative zero (-0.0) weights and targets.
+	negZero := math.Copysign(0, -1)
+	WZero := make([]float64, 33)
+	YZero := make([]float64, 33)
+	for i := range WZero {
+		WZero[i] = negZero
+		YZero[i] = negZero
+	}
+	checkPair("neg_zero", WZero, YZero, 0, 0)
+
+	// 4. Subnormals.
+	WSub := make([]float64, 37)
+	YSub := make([]float64, 37)
+	for i := range WSub {
+		WSub[i] = math.SmallestNonzeroFloat64 * float64(i+1)
+		YSub[i] = 1.0 + float64(i%5)*1e-310
+	}
+	checkPair("subnormals", WSub, YSub, 1e-12, 1e-300)
+
+	// 5. Large cancellations.
+	WCancel := make([]float64, 41)
+	YCancel := make([]float64, 41)
+	for i := range WCancel {
+		WCancel[i] = 1.0
+		if i%2 == 0 {
+			YCancel[i] = 1e12 + float64(i)*0.25
+		} else {
+			YCancel[i] = -1e12 + float64(i)*0.25
+		}
+	}
+	checkPair("large_cancellations", WCancel, YCancel, 1e-10, 1e-3)
 }
 
-func BenchmarkWeightedSumIndirectAVX512(b *testing.B) {
-	if !hasAVX512 {
-		b.Skip("AVX-512 is not supported on this host")
+func TestLeafwiseRootSum_SIMDMatchesScalar(t *testing.T) {
+	origAVX512 := hasAVX512
+	origAVX2 := hasAVX2
+	defer func() {
+		hasAVX512 = origAVX512
+		hasAVX2 = origAVX2
+	}()
+
+	const nSamples = 256
+	const nFeatures = 6
+	X := make([]FeatureVector, nSamples)
+	Y := make([]float64, nSamples)
+	W := make([]float64, nSamples)
+	for i := 0; i < nSamples; i++ {
+		vals := make([]float64, nFeatures)
+		for f := 0; f < nFeatures; f++ {
+			vals[f] = float64((i*17+f*11)%41) * 0.25
+		}
+		X[i] = FeatureVector{Values: vals}
+		Y[i] = 3.0*vals[0] - 2.0*vals[1] + 0.5*vals[2] + float64(i%7)*0.25
+		W[i] = 0.5 + float64(i%5)*0.25
 	}
-	n := 1024
-	W := make([]float64, n)
-	Y := make([]float64, n)
-	indices := make([]int, n)
-	for i := 0; i < n; i++ {
-		W[i] = float64(i+1) * 0.5
-		Y[i] = float64((i*17)%31) - 15.0
-		indices[i] = i
+	data := ToColumnar(X, Y, W)
+	params := LightGBMParams{
+		MaxDepth:        5,
+		MaxLeaves:       16,
+		MinChildSamples: 5,
+		Estimators:      20,
+		LearningRate:    0.1,
+		L2LeafReg:       1.0,
 	}
 
-	b.ResetTimer()
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		_, _ = computeWeightedSumAVX512(W, Y, indices)
-	}
-}
+	// Train with host SIMD enabled.
+	hasAVX512 = origAVX512
+	hasAVX2 = origAVX2
+	simdTrees, simdBase := TrainLeafwiseGBDTColumnar(data, params)
 
-func BenchmarkWeightedSumIndirectAVX2(b *testing.B) {
-	if !hasAVX2 {
-		b.Skip("AVX2 is not supported on this host")
-	}
-	n := 1024
-	W := make([]float64, n)
-	Y := make([]float64, n)
-	indices := make([]int, n)
-	for i := 0; i < n; i++ {
-		W[i] = float64(i+1) * 0.5
-		Y[i] = float64((i*17)%31) - 15.0
-		indices[i] = i
-	}
+	// Train with forced scalar fallback.
+	hasAVX512 = false
+	hasAVX2 = false
+	scalarTrees, scalarBase := TrainLeafwiseGBDTColumnar(data, params)
 
-	b.ResetTimer()
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		_, _ = computeWeightedSumAVX2(W, Y, indices)
+	if math.Abs(simdBase-scalarBase) > 1e-11 {
+		t.Fatalf("baseValue mismatch: simd=%v scalar=%v", simdBase, scalarBase)
 	}
-}
-
-func BenchmarkWeightedSumIndirectScalar(b *testing.B) {
-	n := 1024
-	W := make([]float64, n)
-	Y := make([]float64, n)
-	indices := make([]int, n)
-	for i := 0; i < n; i++ {
-		W[i] = float64(i+1) * 0.5
-		Y[i] = float64((i*17)%31) - 15.0
-		indices[i] = i
+	if len(simdTrees) != len(scalarTrees) {
+		t.Fatalf("tree count mismatch: simd=%d scalar=%d", len(simdTrees), len(scalarTrees))
 	}
-
-	b.ResetTimer()
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		_, _ = computeWeightedSumScalar(W, Y, indices)
+	for ti := range simdTrees {
+		if len(simdTrees[ti].Nodes) != len(scalarTrees[ti].Nodes) {
+			t.Fatalf("tree %d node count mismatch: simd=%d scalar=%d", ti, len(simdTrees[ti].Nodes), len(scalarTrees[ti].Nodes))
+		}
+		for ni := range simdTrees[ti].Nodes {
+			sn := simdTrees[ti].Nodes[ni]
+			cn := scalarTrees[ti].Nodes[ni]
+			if sn.SplitFeature != cn.SplitFeature || sn.LeftChild != cn.LeftChild || sn.RightChild != cn.RightChild || sn.SplitValue != cn.SplitValue {
+				t.Fatalf("tree %d node %d structure mismatch: simd=%+v scalar=%+v", ti, ni, sn, cn)
+			}
+			if math.Abs(sn.LeafValue-cn.LeafValue) > 1e-10 {
+				t.Fatalf("tree %d node %d leaf mismatch: simd=%v scalar=%v", ti, ni, sn.LeafValue, cn.LeafValue)
+			}
+		}
 	}
 }
 

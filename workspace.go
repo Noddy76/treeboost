@@ -301,20 +301,3 @@ func partitionSamplesInPlace(sampleIdxs []int, start, end int, featureValues []f
 	}
 	return i
 }
-
-func computeWeightedError(Y []float64, W []float64, indices []int) (float64, float64, float64) {
-	if len(indices) == 0 {
-		return 0.0, 0.0, 0.0
-	}
-	sumW, sumWY := computeWeightedSum(W, Y, indices)
-	if sumW <= 1e-9 {
-		return 0.0, 0.0, 0.0
-	}
-	mean := sumWY / sumW
-	var errorSq float64
-	for _, idx := range indices {
-		diff := Y[idx] - mean
-		errorSq += W[idx] * diff * diff
-	}
-	return errorSq, mean, sumW
-}
