@@ -262,10 +262,18 @@ func releaseWorkspace(ws *TrainWorkspace) {
 	trainWorkspacePool.Put(ws)
 }
 
+// validateColsampleErr ensures colsample ratios are strictly valid numbers in [0.0, 1.0].
+func validateColsampleErr(name string, val float64) error {
+	if math.IsNaN(val) || math.IsInf(val, 0) || val < 0.0 || val > 1.0 {
+		return fmt.Errorf("treeboost: invalid %s %v; must be finite and in [0.0, 1.0]", name, val)
+	}
+	return nil
+}
+
 // validateColsample ensures colsample ratios are strictly valid numbers in [0.0, 1.0].
 func validateColsample(name string, val float64) {
-	if math.IsNaN(val) || math.IsInf(val, 0) || val < 0.0 || val > 1.0 {
-		panic(fmt.Sprintf("treeboost: invalid %s %v; must be finite and in [0.0, 1.0]", name, val))
+	if err := validateColsampleErr(name, val); err != nil {
+		panic(err.Error())
 	}
 }
 
@@ -278,10 +286,43 @@ func resolveColsample(name string, val float64) float64 {
 	return val
 }
 
+// validateEarlyStoppingErr ensures patience is non-negative.
+func validateEarlyStoppingErr(patience int) error {
+	if patience < 0 {
+		return fmt.Errorf("treeboost: invalid early stopping patience %d; must be >= 0", patience)
+	}
+	return nil
+}
+
 // validateEarlyStopping ensures patience is non-negative.
 func validateEarlyStopping(patience int) {
-	if patience < 0 {
-		panic(fmt.Sprintf("treeboost: invalid early stopping patience %d; must be >= 0", patience))
+	if err := validateEarlyStoppingErr(patience); err != nil {
+		panic(err.Error())
+	}
+}
+
+// validateEnsembleWeightErr ensures an ensemble component weight is finite and non-negative.
+// Zero weights (including all-zero weight ensembles) are permitted.
+func validateEnsembleWeightErr(name string, w float64) error {
+	if math.IsNaN(w) || math.IsInf(w, 0) || w < 0.0 {
+		return fmt.Errorf("treeboost: invalid %s %v; must be finite and >= 0", name, w)
+	}
+	return nil
+}
+
+// validateLearningRateErr ensures a GBDT learning rate is finite and non-negative.
+// A zero learning rate is permitted.
+func validateLearningRateErr(name string, lr float64) error {
+	if math.IsNaN(lr) || math.IsInf(lr, 0) || lr < 0.0 {
+		return fmt.Errorf("treeboost: invalid %s %v; must be finite and >= 0", name, lr)
+	}
+	return nil
+}
+
+// validateLearningRate ensures a GBDT learning rate is finite and non-negative.
+func validateLearningRate(name string, lr float64) {
+	if err := validateLearningRateErr(name, lr); err != nil {
+		panic(err.Error())
 	}
 }
 
@@ -510,7 +551,7 @@ func evaluateSymmetricFeatureSplitsBinned(
 		if !ws.LevelHasSplit[b] || math.IsNaN(score) || math.IsInf(score, 0) || score >= res.score {
 			continue
 		}
-		val := boundaries[b]*0.5 + boundaries[b+1]*0.5
+		val := histogramMidpoint(boundaries[b], boundaries[b+1])
 		if math.IsNaN(val) || math.IsInf(val, 0) {
 			continue
 		}
@@ -866,9 +907,8 @@ func computeValidationLoss(valData ColumnarDataset, preds []float64, isPinball b
 
 // TrainSymmetricGBDTColumnar fits a CatBoost-style GBDT on ColumnarDataset without per-iteration conversions.
 func TrainSymmetricGBDTColumnar(data ColumnarDataset, params CatBoostParams) ([]Tree, float64) {
-	if params.LossFunction == LossPinball {
-		validateQuantileParams(params.LossFunction, params.Quantile)
-	}
+	validateQuantileParams(params.LossFunction, params.Quantile)
+	validateLearningRate("learning_rate", params.LearningRate)
 	validateEarlyStopping(params.EarlyStoppingPatience)
 	colsampleByTree := resolveColsample("colsample_bytree", params.ColsampleByTree)
 	colsampleByNode := resolveColsample("colsample_bynode", params.ColsampleByNode)
@@ -991,13 +1031,14 @@ func TrainSymmetricGBDTColumnar(data ColumnarDataset, params CatBoostParams) ([]
 			} else {
 				patienceCount++
 				if patienceCount >= params.EarlyStoppingPatience {
-					if bestIter >= 0 {
-						trees = trees[:bestIter+1]
-					}
 					break
 				}
 			}
 		}
+	}
+
+	if useEarlyStopping {
+		trees = trees[:bestIter+1]
 	}
 
 	return trees, baseValue
@@ -1031,15 +1072,9 @@ type lgbBuildNode struct {
 
 type leafwiseSplitCandidateResult struct {
 	gain      float64
+	val       float64
 	activeIdx int
 	feature   int
-	val       float64
-	leftMean  float64
-	rightMean float64
-	leftW     float64
-	leftWY    float64
-	rightW    float64
-	rightWY   float64
 }
 
 func evaluateLeafwiseFeatureSplits(
@@ -1051,7 +1086,6 @@ func evaluateLeafwiseFeatureSplits(
 	maxDepth int,
 	minChildSamples int,
 	lambda float64,
-	maxLeaf float64,
 	ws *TrainWorkspace,
 ) leafwiseSplitCandidateResult {
 	res := leafwiseSplitCandidateResult{gain: -1.0, activeIdx: -1, feature: -1}
@@ -1086,12 +1120,6 @@ func evaluateLeafwiseFeatureSplits(
 				res.activeIdx = i
 				res.feature = f
 				res.val = val
-				res.leftMean = clampLeafValue(leftWY/(leftW+lambda), maxLeaf)
-				res.rightMean = clampLeafValue(rightWY/(rightW+lambda), maxLeaf)
-				res.leftW = leftW
-				res.leftWY = leftWY
-				res.rightW = rightW
-				res.rightWY = rightWY
 			}
 		} else {
 			candidates := getSplitCandidatesColumnar(data, sampleIdxs[leaf.start:leaf.end], f, ws)
@@ -1140,12 +1168,6 @@ func evaluateLeafwiseFeatureSplits(
 					res.activeIdx = i
 					res.feature = f
 					res.val = val
-					res.leftMean = clampLeafValue(sumWYLeft/(sumWLeft+lambda), maxLeaf)
-					res.rightMean = clampLeafValue(sumWYRight/(sumWRight+lambda), maxLeaf)
-					res.leftW = sumWLeft
-					res.leftWY = sumWYLeft
-					res.rightW = sumWRight
-					res.rightWY = sumWYRight
 				}
 			}
 		}
@@ -1232,8 +1254,6 @@ func trainLeafwiseTreeColumnarWithColsample(ws *TrainWorkspace, data ColumnarDat
 		bestGain := -1.0
 		bestF := -1
 		bestVal := 0.0
-		var bestLeftMean, bestRightMean float64
-		var bestLeftW, bestLeftWY, bestRightW, bestRightWY float64
 
 		numFeatures := len(evalFeatures)
 		concurrency := runtime.GOMAXPROCS(0)
@@ -1269,7 +1289,7 @@ func trainLeafwiseTreeColumnarWithColsample(ws *TrainWorkspace, data ColumnarDat
 						feat := evalFeatures[idx]
 						candRes := evaluateLeafwiseFeatureSplits(
 							data, feat, activeLeaves, buildNodes, ws.SampleIdxs,
-							maxDepth, minChildSamples, lambda, maxLeaf, tws,
+							maxDepth, minChildSamples, lambda, tws,
 						)
 						if candRes.gain > workerBest.gain {
 							workerBest = candRes
@@ -1286,12 +1306,6 @@ func trainLeafwiseTreeColumnarWithColsample(ws *TrainWorkspace, data ColumnarDat
 					bestActiveIdx = res.activeIdx
 					bestF = res.feature
 					bestVal = res.val
-					bestLeftMean = res.leftMean
-					bestRightMean = res.rightMean
-					bestLeftW = res.leftW
-					bestLeftWY = res.leftWY
-					bestRightW = res.rightW
-					bestRightWY = res.rightWY
 				}
 			}
 		} else {
@@ -1299,19 +1313,13 @@ func trainLeafwiseTreeColumnarWithColsample(ws *TrainWorkspace, data ColumnarDat
 			for _, f := range evalFeatures {
 				candRes := evaluateLeafwiseFeatureSplits(
 					data, f, activeLeaves, buildNodes, ws.SampleIdxs,
-					maxDepth, minChildSamples, lambda, maxLeaf, ws,
+					maxDepth, minChildSamples, lambda, ws,
 				)
 				if candRes.gain > bestGain {
 					bestGain = candRes.gain
 					bestActiveIdx = candRes.activeIdx
 					bestF = candRes.feature
 					bestVal = candRes.val
-					bestLeftMean = candRes.leftMean
-					bestRightMean = candRes.rightMean
-					bestLeftW = candRes.leftW
-					bestLeftWY = candRes.leftWY
-					bestRightW = candRes.rightW
-					bestRightWY = candRes.rightWY
 				}
 			}
 		}
@@ -1322,14 +1330,43 @@ func trainLeafwiseTreeColumnarWithColsample(ws *TrainWorkspace, data ColumnarDat
 
 		parentIdx := activeLeaves[bestActiveIdx]
 		parent := &buildNodes[parentIdx]
+		parentStart, parentEnd, parentDepth := parent.start, parent.end, parent.depth
 
-		mid := partitionSamplesInPlace(ws.SampleIdxs, parent.start, parent.end, data.Features, bestF*data.NumSamples, bestVal)
-		if mid == parent.start || mid == parent.end {
-			// Partitioning could not divide samples (e.g. constant feature values).
+		mid := partitionSamplesInPlace(ws.SampleIdxs, parentStart, parentEnd, data.Features, bestF*data.NumSamples, bestVal)
+		if mid-parentStart < minChildSamples || parentEnd-mid < minChildSamples {
+			// Partitioning could not divide samples into children satisfying minChildSamples
+			// (e.g. constant feature values or misaligned caller-supplied pre-binned matrix).
 			// Do not corrupt parent node; keep it as a leaf and remove from active list.
 			activeLeaves = append(activeLeaves[:bestActiveIdx], activeLeaves[bestActiveIdx+1:]...)
 			continue
 		}
+
+		var leftW, leftWY float64
+		for i := parentStart; i < mid; i++ {
+			idx := ws.SampleIdxs[i]
+			w := data.Weights[idx]
+			leftW += w
+			leftWY += w * data.Targets[idx]
+		}
+		var rightW, rightWY float64
+		for i := mid; i < parentEnd; i++ {
+			idx := ws.SampleIdxs[i]
+			w := data.Weights[idx]
+			rightW += w
+			rightWY += w * data.Targets[idx]
+		}
+
+		leftLeafVal := 0.0
+		if leftW+lambda > 1e-9 {
+			leftLeafVal = leftWY / (leftW + lambda)
+		}
+		leftLeafVal = clampLeafValue(leftLeafVal, maxLeaf)
+
+		rightLeafVal := 0.0
+		if rightW+lambda > 1e-9 {
+			rightLeafVal = rightWY / (rightW + lambda)
+		}
+		rightLeafVal = clampLeafValue(rightLeafVal, maxLeaf)
 
 		parent.splitFeature = bestF
 		parent.splitValue = bestVal
@@ -1337,33 +1374,33 @@ func trainLeafwiseTreeColumnarWithColsample(ws *TrainWorkspace, data ColumnarDat
 		leftNodeID := len(buildNodes)
 		rightNodeID := len(buildNodes) + 1
 
-		buildNodes[parentIdx].leftChild = leftNodeID
-		buildNodes[parentIdx].rightChild = rightNodeID
+		parent.leftChild = leftNodeID
+		parent.rightChild = rightNodeID
 
 		buildNodes = append(buildNodes,
 			lgbBuildNode{
 				nodeID:       leftNodeID,
-				depth:        buildNodes[parentIdx].depth + 1,
-				start:        buildNodes[parentIdx].start,
+				depth:        parentDepth + 1,
+				start:        parentStart,
 				end:          mid,
 				splitFeature: -1,
 				leftChild:    -1,
 				rightChild:   -1,
-				leafValue:    bestLeftMean,
-				sumW:         bestLeftW,
-				sumWY:        bestLeftWY,
+				leafValue:    leftLeafVal,
+				sumW:         leftW,
+				sumWY:        leftWY,
 			},
 			lgbBuildNode{
 				nodeID:       rightNodeID,
-				depth:        buildNodes[parentIdx].depth + 1,
+				depth:        parentDepth + 1,
 				start:        mid,
-				end:          buildNodes[parentIdx].end,
+				end:          parentEnd,
 				splitFeature: -1,
 				leftChild:    -1,
 				rightChild:   -1,
-				leafValue:    bestRightMean,
-				sumW:         bestRightW,
-				sumWY:        bestRightWY,
+				leafValue:    rightLeafVal,
+				sumW:         rightW,
+				sumWY:        rightWY,
 			},
 		)
 
@@ -1415,9 +1452,8 @@ func trainLeafwiseTree(ws *TrainWorkspace, X []FeatureVector, Y []float64, W []f
 
 // TrainLeafwiseGBDTColumnar fits a leaf-wise GBDT on ColumnarDataset without per-iteration conversions.
 func TrainLeafwiseGBDTColumnar(data ColumnarDataset, params LightGBMParams) ([]Tree, float64) {
-	if params.LossFunction == LossPinball {
-		validateQuantileParams(params.LossFunction, params.Quantile)
-	}
+	validateQuantileParams(params.LossFunction, params.Quantile)
+	validateLearningRate("learning_rate", params.LearningRate)
 	validateEarlyStopping(params.EarlyStoppingPatience)
 	colsampleByTree := resolveColsample("colsample_bytree", params.ColsampleByTree)
 	colsampleByNode := resolveColsample("colsample_bynode", params.ColsampleByNode)
@@ -1540,13 +1576,14 @@ func TrainLeafwiseGBDTColumnar(data ColumnarDataset, params LightGBMParams) ([]T
 			} else {
 				patienceCount++
 				if patienceCount >= params.EarlyStoppingPatience {
-					if bestIter >= 0 {
-						trees = trees[:bestIter+1]
-					}
 					break
 				}
 			}
 		}
+	}
+
+	if useEarlyStopping {
+		trees = trees[:bestIter+1]
 	}
 
 	return trees, baseValue
@@ -1774,9 +1811,7 @@ func trainExtraTree(ws *TrainWorkspace, rng *rand.Rand, X []FeatureVector, Y []f
 // TrainExtraTreesColumnar fits an ExtraTrees regression ensemble on ColumnarDataset without per-iteration conversions.
 func TrainExtraTreesColumnar(data ColumnarDataset, params ExtraTreesParams) []Tree {
 	var trees []Tree
-	if params.LossFunction == LossPinball {
-		validateQuantileParams(params.LossFunction, params.Quantile)
-	}
+	validateQuantileParams(params.LossFunction, params.Quantile)
 	n := data.NumSamples
 	if n == 0 || params.Estimators <= 0 {
 		return trees
@@ -1841,29 +1876,118 @@ func ScaleTreeLeavesInPlace(tree *Tree, factor float64) {
 	}
 }
 
-// validateEnsembleConfig fails fast on invalid early stopping and colsample settings.
+// validateEnsembleConfigErr validates ensemble loss functions, weights, learning rates,
+// early stopping patience, and feature subsampling settings, returning a descriptive error if invalid.
+func validateEnsembleConfigErr(config EnsembleConfig) error {
+	if err := validateLossFunctionErr(config.LossFunction, config.Quantile); err != nil {
+		return err
+	}
+	if err := validateLossFunctionErr(config.CatBoost.LossFunction, config.CatBoost.Quantile); err != nil {
+		return err
+	}
+	if err := validateLossFunctionErr(config.LightGBM.LossFunction, config.LightGBM.Quantile); err != nil {
+		return err
+	}
+	if err := validateLossFunctionErr(config.ExtraTrees.LossFunction, config.ExtraTrees.Quantile); err != nil {
+		return err
+	}
+	if err := validateEnsembleWeightErr("catboost_weight", config.CatBoostWeight); err != nil {
+		return err
+	}
+	if err := validateEnsembleWeightErr("lightgbm_weight", config.LightGBMWeight); err != nil {
+		return err
+	}
+	if err := validateEnsembleWeightErr("extratrees_weight", config.ExtraTreesWeight); err != nil {
+		return err
+	}
+	if err := validateLearningRateErr("catboost learning_rate", config.CatBoost.LearningRate); err != nil {
+		return err
+	}
+	if err := validateLearningRateErr("lightgbm learning_rate", config.LightGBM.LearningRate); err != nil {
+		return err
+	}
+	if err := validateEarlyStoppingErr(config.EarlyStoppingPatience); err != nil {
+		return err
+	}
+	if err := validateEarlyStoppingErr(config.CatBoost.EarlyStoppingPatience); err != nil {
+		return err
+	}
+	if err := validateEarlyStoppingErr(config.LightGBM.EarlyStoppingPatience); err != nil {
+		return err
+	}
+	if err := validateColsampleErr("colsample_bytree", config.ColsampleByTree); err != nil {
+		return err
+	}
+	if err := validateColsampleErr("colsample_bynode", config.ColsampleByNode); err != nil {
+		return err
+	}
+	if err := validateColsampleErr("colsample_bytree", config.CatBoost.ColsampleByTree); err != nil {
+		return err
+	}
+	if err := validateColsampleErr("colsample_bynode", config.CatBoost.ColsampleByNode); err != nil {
+		return err
+	}
+	if err := validateColsampleErr("colsample_bytree", config.LightGBM.ColsampleByTree); err != nil {
+		return err
+	}
+	if err := validateColsampleErr("colsample_bynode", config.LightGBM.ColsampleByNode); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateEnsembleConfig fails fast on invalid ensemble hyperparameters.
 func validateEnsembleConfig(config EnsembleConfig) {
-	validateEarlyStopping(config.EarlyStoppingPatience)
-	validateEarlyStopping(config.CatBoost.EarlyStoppingPatience)
-	validateEarlyStopping(config.LightGBM.EarlyStoppingPatience)
-	if config.ColsampleByTree != 0.0 {
-		validateColsample("colsample_bytree", config.ColsampleByTree)
+	if err := validateEnsembleConfigErr(config); err != nil {
+		panic(err.Error())
 	}
-	if config.ColsampleByNode != 0.0 {
-		validateColsample("colsample_bynode", config.ColsampleByNode)
+}
+
+// normalizeEnsembleWeights zeroes weights for disabled components and normalizes active
+// component weights to sum to 1.0 without overflowing or underflowing on extreme finite scales.
+//
+// ExtraTreesWeight is always zeroed when etEst <= 0 (ExtraTrees has no baseValue).
+// When at least one component has estimators > 0, CatBoostWeight (cbIters <= 0) and
+// LightGBMWeight (lgbEst <= 0) are also zeroed so disabled components do not dilute active
+// predictions with a constant baseValue. If all three components have <= 0 estimators,
+// CatBoostWeight and LightGBMWeight are preserved and normalized so constant baseValue models work.
+// All-zero weight configurations return (0, 0, 0).
+func normalizeEnsembleWeights(cbW, lgbW, etW float64, cbIters, lgbEst, etEst int) (float64, float64, float64) {
+	if cbW == 0 {
+		cbW = 0.0
 	}
-	if config.CatBoost.ColsampleByTree != 0.0 {
-		validateColsample("colsample_bytree", config.CatBoost.ColsampleByTree)
+	if lgbW == 0 {
+		lgbW = 0.0
 	}
-	if config.CatBoost.ColsampleByNode != 0.0 {
-		validateColsample("colsample_bynode", config.CatBoost.ColsampleByNode)
+	if etW == 0 {
+		etW = 0.0
 	}
-	if config.LightGBM.ColsampleByTree != 0.0 {
-		validateColsample("colsample_bytree", config.LightGBM.ColsampleByTree)
+
+	if etEst <= 0 {
+		etW = 0.0
 	}
-	if config.LightGBM.ColsampleByNode != 0.0 {
-		validateColsample("colsample_bynode", config.LightGBM.ColsampleByNode)
+	if cbIters > 0 || lgbEst > 0 || etEst > 0 {
+		if cbIters <= 0 {
+			cbW = 0.0
+		}
+		if lgbEst <= 0 {
+			lgbW = 0.0
+		}
 	}
+
+	maxW := math.Max(cbW, math.Max(lgbW, etW))
+	if maxW <= 0.0 {
+		return 0.0, 0.0, 0.0
+	}
+
+	total := cbW + lgbW + etW
+	if !math.IsInf(total, 0) && math.Abs(total-1.0) <= 1e-12 {
+		return cbW, lgbW, etW
+	}
+
+	cbS, lgbS, etS := cbW/maxW, lgbW/maxW, etW/maxW
+	sumS := cbS + lgbS + etS
+	return cbS / sumS, lgbS / sumS, etS / sumS
 }
 
 // TrainEnsembleWithWeights trains a multi-algorithm tree ensemble on row-oriented feature vectors X.
@@ -1923,7 +2047,6 @@ func TrainEnsembleColumnar(data ColumnarDataset, config EnsembleConfig) *Model {
 	}
 
 	if config.LossFunction == LossPinball {
-		validateQuantileParams(config.LossFunction, config.Quantile)
 		if config.CatBoost.LossFunction == "" {
 			config.CatBoost.LossFunction = LossPinball
 			config.CatBoost.Quantile = config.Quantile
@@ -1938,17 +2061,8 @@ func TrainEnsembleColumnar(data ColumnarDataset, config EnsembleConfig) *Model {
 		}
 	}
 	cbParams := config.CatBoost
-	if cbParams.LossFunction == LossPinball {
-		validateQuantileParams(cbParams.LossFunction, cbParams.Quantile)
-	}
 	lgbParams := config.LightGBM
-	if lgbParams.LossFunction == LossPinball {
-		validateQuantileParams(lgbParams.LossFunction, lgbParams.Quantile)
-	}
 	etParams := config.ExtraTrees
-	if etParams.LossFunction == LossPinball {
-		validateQuantileParams(etParams.LossFunction, etParams.Quantile)
-	}
 
 	// Propagate EnsembleConfig level colsample and early stopping parameters if not explicitly set on sub-models
 	if cbParams.ColsampleByTree <= 0.0 && config.ColsampleByTree > 0.0 {
@@ -1998,18 +2112,23 @@ func TrainEnsembleColumnar(data ColumnarDataset, config EnsembleConfig) *Model {
 		etParams.MaxLeafValue = maxLeaf
 	}
 
+	cbW, lgbW, etW := normalizeEnsembleWeights(
+		config.CatBoostWeight, config.LightGBMWeight, config.ExtraTreesWeight,
+		cbParams.Iterations, lgbParams.Estimators, etParams.Estimators,
+	)
+
 	cbTrees, cbBase := TrainSymmetricGBDTColumnar(data, cbParams)
 	lgbTrees, lgbBase := TrainLeafwiseGBDTColumnar(data, lgbParams)
 	etTrees := TrainExtraTreesColumnar(data, etParams)
 
-	combinedBase := config.CatBoostWeight*cbBase + config.LightGBMWeight*lgbBase
+	combinedBase := cbW*cbBase + lgbW*lgbBase
 	combinedBase = clampLeafValue(combinedBase, maxLeaf)
 
 	totalTrees := len(cbTrees) + len(lgbTrees) + len(etTrees)
 	combinedTrees := make([]Tree, 0, totalTrees)
 
 	for i := range cbTrees {
-		ScaleTreeLeavesInPlace(&cbTrees[i], config.CatBoostWeight*config.CatBoost.LearningRate)
+		ScaleTreeLeavesInPlace(&cbTrees[i], cbW*cbParams.LearningRate)
 		for j := range cbTrees[i].Nodes {
 			if cbTrees[i].Nodes[j].SplitFeature == -1 {
 				cbTrees[i].Nodes[j].LeafValue = clampLeafValue(cbTrees[i].Nodes[j].LeafValue, maxLeaf)
@@ -2019,7 +2138,7 @@ func TrainEnsembleColumnar(data ColumnarDataset, config EnsembleConfig) *Model {
 	}
 
 	for i := range lgbTrees {
-		ScaleTreeLeavesInPlace(&lgbTrees[i], config.LightGBMWeight*config.LightGBM.LearningRate)
+		ScaleTreeLeavesInPlace(&lgbTrees[i], lgbW*lgbParams.LearningRate)
 		for j := range lgbTrees[i].Nodes {
 			if lgbTrees[i].Nodes[j].SplitFeature == -1 {
 				lgbTrees[i].Nodes[j].LeafValue = clampLeafValue(lgbTrees[i].Nodes[j].LeafValue, maxLeaf)
@@ -2029,8 +2148,8 @@ func TrainEnsembleColumnar(data ColumnarDataset, config EnsembleConfig) *Model {
 	}
 
 	etScale := 0.0
-	if config.ExtraTrees.Estimators > 0 {
-		etScale = config.ExtraTreesWeight / float64(config.ExtraTrees.Estimators)
+	if len(etTrees) > 0 {
+		etScale = etW / float64(len(etTrees))
 	}
 	for i := range etTrees {
 		ScaleTreeLeavesInPlace(&etTrees[i], etScale)
@@ -2086,20 +2205,6 @@ func TrainQuantileEnsembleColumnar(data ColumnarDataset, quantile float64, confi
 	config.LightGBM.Quantile = quantile
 	config.ExtraTrees.LossFunction = LossPinball
 	config.ExtraTrees.Quantile = quantile
-
-	totalWeight := config.CatBoostWeight + config.LightGBMWeight
-	if config.ExtraTrees.Estimators > 0 {
-		totalWeight += config.ExtraTreesWeight
-	} else {
-		config.ExtraTreesWeight = 0.0
-	}
-	if totalWeight > 1e-9 && math.Abs(totalWeight-1.0) > 1e-9 {
-		config.CatBoostWeight /= totalWeight
-		config.LightGBMWeight /= totalWeight
-		if config.ExtraTrees.Estimators > 0 {
-			config.ExtraTreesWeight /= totalWeight
-		}
-	}
 
 	return TrainEnsembleColumnar(data, config)
 }

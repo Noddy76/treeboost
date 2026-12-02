@@ -221,6 +221,25 @@ func TestFailFastValidation(t *testing.T) {
 			Quantile:     1.5,
 		})
 	})
+
+	// Unknown / mis-cased loss function identifiers must fail fast
+	for _, badLoss := range []string{"Pinball", "MSE", "pinbal", "mae"} {
+		if err := validateLossFunctionErr(badLoss, 0.5); err == nil {
+			t.Fatalf("validateLossFunctionErr(%q, 0.5) = nil, want error", badLoss)
+		}
+		assertPanics(t, fmt.Sprintf("validateQuantileParams(%q, 0.5)", badLoss), func() {
+			validateQuantileParams(badLoss, 0.5)
+		})
+	}
+	if err := validateLossFunctionErr("", 0.0); err != nil {
+		t.Fatalf("validateLossFunctionErr('', 0.0) = %v, want nil", err)
+	}
+	if err := validateLossFunctionErr(LossMSE, 0.0); err != nil {
+		t.Fatalf("validateLossFunctionErr(LossMSE, 0.0) = %v, want nil", err)
+	}
+	if err := validateLossFunctionErr(LossPinball, 0.5); err != nil {
+		t.Fatalf("validateLossFunctionErr(LossPinball, 0.5) = %v, want nil", err)
+	}
 }
 
 func TestWeightedQuantile_InfinitesimalAndExtremeWeights(t *testing.T) {

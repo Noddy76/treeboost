@@ -26,14 +26,29 @@ const (
 	LossPinball = "pinball"
 )
 
-// validateQuantileParams validates the loss function and target quantile.
-// If lossFunction is "pinball", quantile must be finite and strictly within (0.0, 1.0).
-// If invalid or unset, it panics immediately with a descriptive message.
-func validateQuantileParams(lossFunction string, quantile float64) {
-	if lossFunction == LossPinball {
+// validateLossFunctionErr validates the loss function identifier and target quantile.
+// Accepted lossFunction values are "", LossMSE, and LossPinball.
+// If lossFunction is LossPinball, quantile must be finite and strictly within (0.0, 1.0).
+func validateLossFunctionErr(lossFunction string, quantile float64) error {
+	switch lossFunction {
+	case "", LossMSE:
+		return nil
+	case LossPinball:
 		if math.IsNaN(quantile) || math.IsInf(quantile, 0) || quantile <= 0.0 || quantile >= 1.0 {
-			panic(fmt.Sprintf("treeboost: invalid quantile %v; must be finite and in (0.0, 1.0)", quantile))
+			return fmt.Errorf("treeboost: invalid quantile %v; must be finite and in (0.0, 1.0)", quantile)
 		}
+		return nil
+	default:
+		return fmt.Errorf("treeboost: invalid loss function %q; must be %q, %q, or empty", lossFunction, LossMSE, LossPinball)
+	}
+}
+
+// validateQuantileParams validates the loss function and target quantile.
+// If lossFunction is unknown or LossPinball has an invalid quantile, it panics immediately
+// with a descriptive message.
+func validateQuantileParams(lossFunction string, quantile float64) {
+	if err := validateLossFunctionErr(lossFunction, quantile); err != nil {
+		panic(err.Error())
 	}
 }
 

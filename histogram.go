@@ -47,6 +47,13 @@ func (h *FeatureHistogram) Reset() {
 	}
 }
 
+// histogramMidpoint computes the overflow-safe arithmetic midpoint of two finite adjacent bin boundaries.
+// Shared identically across QuantizeDataset, FindBestHistogramSplit*, and evaluateSymmetricFeatureSplitsBinned
+// so quantized bin membership matches continuous split routing bit-for-bit across all IEEE-754 floats.
+func histogramMidpoint(a, b float64) float64 {
+	return a*0.5 + b*0.5
+}
+
 // QuantizeDataset builds a BinnedDataset from a ColumnarDataset using equal-frequency quantile binning.
 func QuantizeDataset(data ColumnarDataset, maxBins int) BinnedDataset {
 	if maxBins <= 0 || maxBins > 256 {
@@ -67,49 +74,87 @@ func QuantizeDataset(data ColumnarDataset, maxBins int) BinnedDataset {
 	binCounts := make([]int, nFeatures)
 
 	scratch := make([]float64, nSamples)
+	var mids [256]float64
 
 	for f := 0; f < nFeatures; f++ {
 		fOffset := f * nSamples
-		copy(scratch, data.Features[fOffset:fOffset+nSamples])
-		fallbackVal := 0.0
-		var finiteCount int
+		finiteVals := scratch[:0]
 		for i := 0; i < nSamples; i++ {
-			v := scratch[i]
+			v := data.Features[fOffset+i]
 			if !math.IsNaN(v) && !math.IsInf(v, 0) {
-				finiteCount++
-				fallbackVal += (v - fallbackVal) / float64(finiteCount)
+				if v == 0 {
+					v = 0.0
+				}
+				finiteVals = append(finiteVals, v)
 			}
 		}
-		if math.IsNaN(fallbackVal) || math.IsInf(fallbackVal, 0) {
-			fallbackVal = 0.0
-		}
-		for i := 0; i < nSamples; i++ {
-			if math.IsNaN(scratch[i]) || math.IsInf(scratch[i], 0) {
-				scratch[i] = fallbackVal
-			}
-		}
-		sort.Float64s(scratch)
 
+		finiteCount := len(finiteVals)
 		var boundaries []float64
-		step := float64(nSamples) / float64(maxBins)
-		if step < 1.0 {
-			step = 1.0
-		}
-		lastVal := scratch[0]
-		if math.IsNaN(lastVal) || math.IsInf(lastVal, 0) {
-			lastVal = 0.0
-		}
-		boundaries = append(boundaries, lastVal)
+		if finiteCount == 0 {
+			boundaries = []float64{0.0}
+		} else {
+			sort.Float64s(finiteVals)
+			if finiteVals[0] == finiteVals[finiteCount-1] {
+				boundaries = []float64{finiteVals[0]}
+			} else {
+				distinct := 1
+				prev := finiteVals[0]
+				for i := 1; i < finiteCount; i++ {
+					if finiteVals[i] > prev {
+						distinct++
+						prev = finiteVals[i]
+						if distinct > maxBins {
+							break
+						}
+					}
+				}
 
-		for b := 1; b < maxBins; b++ {
-			idx := int(float64(b) * step)
-			if idx >= nSamples {
-				idx = nSamples - 1
-			}
-			val := scratch[idx]
-			if !math.IsNaN(val) && !math.IsInf(val, 0) && val > lastVal {
-				boundaries = append(boundaries, val)
-				lastVal = val
+				if distinct <= maxBins {
+					boundaries = make([]float64, 0, distinct)
+					boundaries = append(boundaries, finiteVals[0])
+					prev = finiteVals[0]
+					for i := 1; i < finiteCount; i++ {
+						if finiteVals[i] > prev {
+							boundaries = append(boundaries, finiteVals[i])
+							prev = finiteVals[i]
+						}
+					}
+				} else {
+					boundaries = make([]float64, 0, maxBins)
+					step := float64(finiteCount) / float64(maxBins)
+					for b := 0; b < maxBins; b++ {
+						idx := int((float64(b) + 0.5) * step)
+						if idx >= finiteCount {
+							idx = finiteCount - 1
+						}
+						val := finiteVals[idx]
+						if len(boundaries) == 0 || val > boundaries[len(boundaries)-1] {
+							boundaries = append(boundaries, val)
+						}
+					}
+
+					// Massive-tie safeguard: if all centered quantile probes landed inside a single
+					// tie mass c, capture adjacent distinct finite values (< c and/or > c) without
+					// exceeding maxBins.
+					if len(boundaries) == 1 && maxBins >= 2 {
+						c := boundaries[0]
+						if finiteVals[0] < c {
+							firstC := sort.SearchFloat64s(finiteVals, c)
+							if firstC > 0 {
+								boundaries = []float64{finiteVals[firstC-1], c}
+							}
+						}
+						if len(boundaries) < maxBins && finiteVals[finiteCount-1] > c {
+							afterC := sort.Search(finiteCount, func(i int) bool {
+								return finiteVals[i] > c
+							})
+							if afterC < finiteCount {
+								boundaries = append(boundaries, finiteVals[afterC])
+							}
+						}
+					}
+				}
 			}
 		}
 
@@ -117,19 +162,35 @@ func QuantizeDataset(data ColumnarDataset, maxBins int) BinnedDataset {
 		binCounts[f] = numBins
 		binBoundaries[f] = boundaries
 
+		if numBins <= 1 {
+			continue
+		}
+
+		numMids := numBins - 1
+		for b := 0; b < numMids; b++ {
+			mids[b] = histogramMidpoint(boundaries[b], boundaries[b+1])
+		}
+
 		for i := 0; i < nSamples; i++ {
 			val := data.Features[fOffset+i]
-			if math.IsNaN(val) || math.IsInf(val, 0) {
-				val = fallbackVal
+			if math.IsInf(val, -1) {
+				bins[fOffset+i] = 0
+				continue
 			}
-			binIdx := sort.SearchFloat64s(boundaries, val)
-			if binIdx >= numBins {
-				binIdx = numBins - 1
+			if math.IsNaN(val) || math.IsInf(val, 1) {
+				bins[fOffset+i] = uint8(numMids)
+				continue
 			}
-			if binIdx < 0 {
-				binIdx = 0
+			lo, hi := 0, numMids
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				if val < mids[mid] {
+					hi = mid
+				} else {
+					lo = mid + 1
+				}
 			}
-			bins[fOffset+i] = uint8(binIdx)
+			bins[fOffset+i] = uint8(lo)
 		}
 	}
 
@@ -238,12 +299,7 @@ func FindBestHistogramSplitReg(hist *FeatureHistogram, boundaries []float64, tot
 		}
 
 		if score < bestScore {
-			var splitCandidate float64
-			if b+1 < numBins {
-				splitCandidate = boundaries[b]*0.5 + boundaries[b+1]*0.5
-			} else {
-				splitCandidate = boundaries[b]
-			}
+			splitCandidate := histogramMidpoint(boundaries[b], boundaries[b+1])
 			if math.IsNaN(splitCandidate) || math.IsInf(splitCandidate, 0) {
 				continue
 			}
@@ -335,12 +391,7 @@ func FindBestHistogramSplitWithCountsReg(hist *FeatureHistogram, boundaries []fl
 		}
 
 		if scoreVal < bestScore {
-			var splitCandidate float64
-			if b+1 < numBins {
-				splitCandidate = boundaries[b]*0.5 + boundaries[b+1]*0.5
-			} else {
-				splitCandidate = boundaries[b]
-			}
+			splitCandidate := histogramMidpoint(boundaries[b], boundaries[b+1])
 			if math.IsNaN(splitCandidate) || math.IsInf(splitCandidate, 0) {
 				continue
 			}

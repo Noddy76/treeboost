@@ -241,6 +241,8 @@ func FuzzHistogramPartitionParity(f *testing.F) {
 	f.Add(float64(-1.0), float64(1.0), float64(-100.0), float64(100.0), float64(1e-10), 17)
 	f.Add(float64(5.0), float64(5.0), float64(68.38), float64(68.38), float64(100.0), 99)
 	f.Add(float64(0.0), float64(6.0), float64(0.0), float64(1000.0), float64(1e-5), 7)
+	f.Add(float64(1.0), math.Nextafter(1.0, 2.0), float64(10.0), float64(50.0), float64(1.0), 3)
+	f.Add(float64(1.5e308), float64(1.7e308), float64(1.0), float64(2.0), float64(1.0), 5)
 
 	f.Fuzz(func(t *testing.T, f0, f1, y0, y1, weightScale float64, patternSeed int) {
 		if math.IsNaN(f0) || math.IsNaN(f1) || math.IsNaN(y0) || math.IsNaN(y1) || math.IsNaN(weightScale) {
@@ -264,13 +266,16 @@ func FuzzHistogramPartitionParity(f *testing.F) {
 		for i := 0; i < nSamples; i++ {
 			// Create discrete/repeated pattern on feature 0 to challenge histogram boundaries
 			mod := (i + patternSeed) % 4
+			if mod < 0 {
+				mod += 4
+			}
 			switch mod {
 			case 0:
 				features[i] = f0
 			case 1:
 				features[i] = f1
 			case 2:
-				features[i] = (f0 + f1) * 0.5
+				features[i] = f0*0.5 + f1*0.5
 			default:
 				features[i] = f0 + float64(i)*0.1
 			}
@@ -296,39 +301,65 @@ func FuzzHistogramPartitionParity(f *testing.F) {
 			Targets:     targets,
 			Weights:     weights,
 		}
+
+		// 1. Direct check: Histogram slice vs In-place partition for both maxBins=256 and maxBins=8.
+		for _, maxBins := range []int{256, 8} {
+			cd.Binned = QuantizeDataset(cd, maxBins)
+			var hist FeatureHistogram
+			sampleIdxs := make([]int, nSamples)
+			for i := range sampleIdxs {
+				sampleIdxs[i] = i
+			}
+
+			BuildHistogramSlice(cd.Binned.Bins, 0, cd.Weights, cd.Targets, sampleIdxs, 0, nSamples, &hist)
+			splitVal, score, leftW, leftWY, rightW, rightWY, ok := FindBestHistogramSplitWithCounts(
+				&hist, cd.Binned.BinBoundaries[0], 0, 0, nSamples, 2)
+
+			if ok {
+				if math.IsNaN(splitVal) || math.IsInf(splitVal, 0) {
+					t.Fatalf("maxBins=%d: splitVal is non-finite: %f", maxBins, splitVal)
+				}
+				if math.IsNaN(score) || math.IsInf(score, 0) {
+					t.Fatalf("maxBins=%d: score is non-finite: %f", maxBins, score)
+				}
+				if leftW < 0.0 || rightW < 0.0 {
+					t.Fatalf("maxBins=%d: negative child weight: leftW=%f, rightW=%f", maxBins, leftW, rightW)
+				}
+				if math.IsNaN(leftWY) || math.IsNaN(rightWY) {
+					t.Fatalf("maxBins=%d: non-finite weighted sum: leftWY=%f, rightWY=%f", maxBins, leftWY, rightWY)
+				}
+
+				// Locate splitBin matching splitVal and compute exact histogram left count.
+				bounds := cd.Binned.BinBoundaries[0]
+				splitBin := -1
+				for b := 0; b < len(bounds)-1; b++ {
+					if bounds[b]*0.5+bounds[b+1]*0.5 == splitVal {
+						splitBin = b
+						break
+					}
+				}
+				if splitBin < 0 {
+					t.Fatalf("maxBins=%d: splitVal %v not equal to any adjacent boundary midpoint", maxBins, splitVal)
+				}
+				histLeftCount := 0
+				for b := 0; b <= splitBin; b++ {
+					histLeftCount += hist.Count[b]
+				}
+
+				// Verify in-place partitioning matches histogram count exactly and honors minChildSamples=2.
+				mid := partitionSamplesInPlace(sampleIdxs, 0, nSamples, cd.Features, 0, splitVal)
+				if mid != histLeftCount {
+					t.Fatalf("maxBins=%d: partition parity mismatch: mid=%d != histLeftCount=%d (splitVal=%v, splitBin=%d)",
+						maxBins, mid, histLeftCount, splitVal, splitBin)
+				}
+				if mid < 2 || nSamples-mid < 2 {
+					t.Fatalf("maxBins=%d: partition violated minChildSamples=2: left=%d, right=%d",
+						maxBins, mid, nSamples-mid)
+				}
+			}
+		}
+
 		cd.Binned = QuantizeDataset(cd, 256)
-
-		// 1. Direct check: Histogram slice vs In-place partition
-		var hist FeatureHistogram
-		sampleIdxs := make([]int, nSamples)
-		for i := range sampleIdxs {
-			sampleIdxs[i] = i
-		}
-
-		BuildHistogramSlice(cd.Binned.Bins, 0, cd.Weights, cd.Targets, sampleIdxs, 0, nSamples, &hist)
-		splitVal, score, leftW, leftWY, rightW, rightWY, ok := FindBestHistogramSplitWithCounts(
-			&hist, cd.Binned.BinBoundaries[0], 0, 0, nSamples, 2)
-
-		if ok {
-			if math.IsNaN(splitVal) || math.IsInf(splitVal, 0) {
-				t.Fatalf("splitVal is non-finite: %f", splitVal)
-			}
-			if math.IsNaN(score) || math.IsInf(score, 0) {
-				t.Fatalf("score is non-finite: %f", score)
-			}
-			if leftW < 0.0 || rightW < 0.0 {
-				t.Fatalf("negative child weight: leftW=%f, rightW=%f", leftW, rightW)
-			}
-			if math.IsNaN(leftWY) || math.IsNaN(rightWY) {
-				t.Fatalf("non-finite weighted sum: leftWY=%f, rightWY=%f", leftWY, rightWY)
-			}
-
-			// Verify in-place partitioning with this splitVal
-			mid := partitionSamplesInPlace(sampleIdxs, 0, nSamples, cd.Features, 0, splitVal)
-			if mid < 0 || mid > nSamples {
-				t.Fatalf("partition mid %d out of bounds [0, %d]", mid, nSamples)
-			}
-		}
 
 		// 2. Full Leafwise GBDT tree training on this challenging dataset
 		const maxLeafBound = 500.0
@@ -614,5 +645,257 @@ func TestHistogramSplitReg_InvalidLambdaPanics(t *testing.T) {
 				fn()
 			}()
 		}
+	}
+}
+
+func TestHistogramPartitionParity_ContinuousAndSpecialFloats(t *testing.T) {
+	checkParity := func(t *testing.T, name string, features []float64, maxBins int, minChildSamples int) BinnedDataset {
+		t.Helper()
+		n := len(features)
+		targets := make([]float64, n)
+		weights := make([]float64, n)
+		for i := 0; i < n; i++ {
+			targets[i] = float64(i%17) - 8.0
+			weights[i] = 1.0 + float64(i%5)*0.25
+		}
+		cd := ColumnarDataset{
+			NumSamples:  n,
+			NumFeatures: 1,
+			Features:    features,
+			Targets:     targets,
+			Weights:     weights,
+		}
+		binned := QuantizeDataset(cd, maxBins)
+		bounds := binned.BinBoundaries[0]
+		if len(bounds) < 1 || len(bounds) > maxBins {
+			t.Fatalf("%s: len(bounds)=%d out of [1, %d]", name, len(bounds), maxBins)
+		}
+		if binned.BinCounts[0] != len(bounds) {
+			t.Fatalf("%s: BinCounts[0]=%d != len(bounds)=%d", name, binned.BinCounts[0], len(bounds))
+		}
+		for b := 0; b < len(bounds); b++ {
+			if math.IsNaN(bounds[b]) || math.IsInf(bounds[b], 0) {
+				t.Fatalf("%s: non-finite boundary[%d]=%v", name, b, bounds[b])
+			}
+			if b > 0 && bounds[b] <= bounds[b-1] {
+				t.Fatalf("%s: non-strictly-increasing boundaries[%d]=%v <= [%d]=%v", name, b, bounds[b], b-1, bounds[b-1])
+			}
+		}
+
+		sampleIdxs := make([]int, n)
+		for i := range sampleIdxs {
+			sampleIdxs[i] = i
+		}
+		var hist FeatureHistogram
+		BuildHistogramSlice(binned.Bins, 0, weights, targets, sampleIdxs, 0, n, &hist)
+
+		// Verify exact bijection and partition parity at EVERY bin boundary b.
+		var cumCount int
+		var cumW, cumWY float64
+		for b := 0; b < len(bounds)-1; b++ {
+			cumCount += hist.Count[b]
+			cumW += hist.SumW[b]
+			cumWY += hist.SumWY[b]
+			splitVal := bounds[b]*0.5 + bounds[b+1]*0.5
+			if math.IsNaN(splitVal) || math.IsInf(splitVal, 0) {
+				t.Fatalf("%s: non-finite midpoint at b=%d: %v", name, b, splitVal)
+			}
+
+			for i := 0; i < n; i++ {
+				x := features[i]
+				inLeftBin := int(binned.Bins[i]) <= b
+				inLeftRoute := !math.IsNaN(x) && x < splitVal
+				if inLeftBin != inLeftRoute {
+					t.Fatalf("%s: bijection violation at b=%d sample=%d x=%v: bin=%d (<=%d is %v) vs x<%v is %v",
+						name, b, i, x, binned.Bins[i], b, inLeftBin, splitVal, inLeftRoute)
+				}
+			}
+
+			for i := range sampleIdxs {
+				sampleIdxs[i] = i
+			}
+			mid := partitionSamplesInPlace(sampleIdxs, 0, n, features, 0, splitVal)
+			if mid != cumCount {
+				t.Fatalf("%s: b=%d partition mid=%d != hist cumCount=%d (splitVal=%v)", name, b, mid, cumCount, splitVal)
+			}
+			var partW, partWY float64
+			for i := 0; i < mid; i++ {
+				idx := sampleIdxs[i]
+				partW += weights[idx]
+				partWY += weights[idx] * targets[idx]
+			}
+			if math.Abs(partW-cumW) > 1e-9*math.Max(1.0, math.Abs(cumW)) {
+				t.Fatalf("%s: b=%d leftW mismatch: partition=%v vs hist=%v", name, b, partW, cumW)
+			}
+			if math.Abs(partWY-cumWY) > 1e-9*math.Max(1.0, math.Abs(cumWY)) {
+				t.Fatalf("%s: b=%d leftWY mismatch: partition=%v vs hist=%v", name, b, partWY, cumWY)
+			}
+		}
+
+		// Verify FindBestHistogramSplitWithCountsReg matches partitionSamplesInPlace exactly.
+		splitVal, _, leftW, leftWY, rightW, rightWY, ok := FindBestHistogramSplitWithCountsReg(&hist, bounds, 0, 0, n, minChildSamples, 1.0)
+		if ok {
+			for i := range sampleIdxs {
+				sampleIdxs[i] = i
+			}
+			mid := partitionSamplesInPlace(sampleIdxs, 0, n, features, 0, splitVal)
+			if mid < minChildSamples || n-mid < minChildSamples {
+				t.Fatalf("%s: best split violated minChildSamples=%d: left=%d right=%d", name, minChildSamples, mid, n-mid)
+			}
+			var partLW, partLWY, partRW, partRWY float64
+			for i := 0; i < mid; i++ {
+				idx := sampleIdxs[i]
+				partLW += weights[idx]
+				partLWY += weights[idx] * targets[idx]
+			}
+			for i := mid; i < n; i++ {
+				idx := sampleIdxs[i]
+				partRW += weights[idx]
+				partRWY += weights[idx] * targets[idx]
+			}
+			if math.Abs(partLW-leftW) > 1e-9*math.Max(1.0, math.Abs(leftW)) ||
+				math.Abs(partRW-rightW) > 1e-9*math.Max(1.0, math.Abs(rightW)) ||
+				math.Abs(partLWY-leftWY) > 1e-9*math.Max(1.0, math.Abs(leftWY)) ||
+				math.Abs(partRWY-rightWY) > 1e-9*math.Max(1.0, math.Abs(rightWY)) {
+				t.Fatalf("%s: best split stats mismatch: part=(%v,%v,%v,%v) vs hist=(%v,%v,%v,%v)",
+					name, partLW, partLWY, partRW, partRWY, leftW, leftWY, rightW, rightWY)
+			}
+		}
+		return binned
+	}
+
+	// 1. Continuous N=1000 across maxBins=256, 16, 2
+	cont := make([]float64, 1000)
+	for i := range cont {
+		cont[i] = float64(i)*0.37 - 185.0
+	}
+	checkParity(t, "continuous_1000_256", cont, 256, 5)
+	checkParity(t, "continuous_1000_16", cont, 16, 5)
+	checkParity(t, "continuous_1000_2", cont, 2, 5)
+
+	// 2. Extreme finite boundaries & opposite signs
+	extreme := make([]float64, 40)
+	for i := range extreme {
+		if i < 20 {
+			extreme[i] = 1.5e308
+		} else {
+			extreme[i] = 1.7e308
+		}
+	}
+	checkParity(t, "extreme_1.5e308_1.7e308", extreme, 256, 2)
+
+	oppExtreme := make([]float64, 40)
+	for i := range oppExtreme {
+		if i < 20 {
+			oppExtreme[i] = -1e308
+		} else {
+			oppExtreme[i] = 1e308
+		}
+	}
+	checkParity(t, "extreme_neg1e308_pos1e308", oppExtreme, 256, 2)
+
+	maxAdj := make([]float64, 40)
+	for i := range maxAdj {
+		if i < 20 {
+			maxAdj[i] = math.Nextafter(math.MaxFloat64, 0)
+		} else {
+			maxAdj[i] = math.MaxFloat64
+		}
+	}
+	checkParity(t, "maxfloat_1ulp_adj", maxAdj, 256, 2)
+
+	// 3. 1-ULP adjacent normal floats and subnormals + negative zero
+	ulp1 := make([]float64, 60)
+	v0 := 1.0
+	v1 := math.Nextafter(v0, 2.0)
+	v2 := math.Nextafter(v1, 2.0)
+	for i := range ulp1 {
+		switch i % 3 {
+		case 0:
+			ulp1[i] = v0
+		case 1:
+			ulp1[i] = v1
+		default:
+			ulp1[i] = v2
+		}
+	}
+	checkParity(t, "1ulp_adjacent_normals", ulp1, 256, 2)
+
+	subnorm := make([]float64, 60)
+	negZero := math.Copysign(0.0, -1.0)
+	for i := range subnorm {
+		switch i % 4 {
+		case 0:
+			subnorm[i] = -math.SmallestNonzeroFloat64
+		case 1:
+			subnorm[i] = negZero
+		case 2:
+			subnorm[i] = 0.0
+		default:
+			subnorm[i] = math.SmallestNonzeroFloat64
+		}
+	}
+	checkParity(t, "subnormals_and_negzero", subnorm, 256, 2)
+
+	// 4. Special floats (NaN, +Inf, -Inf, -0.0) mixed with continuous values
+	special := make([]float64, 200)
+	for i := range special {
+		switch i % 10 {
+		case 0:
+			special[i] = math.NaN()
+		case 1:
+			special[i] = math.Inf(1)
+		case 2:
+			special[i] = math.Inf(-1)
+		case 3:
+			special[i] = negZero
+		default:
+			special[i] = float64(i) * 0.5
+		}
+	}
+	checkParity(t, "mixed_special_floats_16", special, 16, 2)
+	checkParity(t, "mixed_special_floats_256", special, 256, 2)
+
+	// 5. All-NaN/Inf feature
+	allSpecial := []float64{math.NaN(), math.Inf(1), math.Inf(-1), math.NaN(), math.Inf(1), math.Inf(-1)}
+	binnedAllSpecial := checkParity(t, "all_nan_inf", allSpecial, 256, 1)
+	if len(binnedAllSpecial.BinBoundaries[0]) != 1 || binnedAllSpecial.BinBoundaries[0][0] != 0.0 {
+		t.Fatalf("all-NaN/Inf feature: expected boundaries [0.0], got %v", binnedAllSpecial.BinBoundaries[0])
+	}
+
+	// 6. Massive-tie safeguard with maxBins=2
+	massiveTiesRight := make([]float64, 1000)
+	for i := 900; i < 1000; i++ {
+		massiveTiesRight[i] = float64(i - 899)
+	}
+	binnedTiesRight := checkParity(t, "massive_ties_right_maxBins2", massiveTiesRight, 2, 2)
+	if len(binnedTiesRight.BinBoundaries[0]) != 2 {
+		t.Fatalf("massive ties (maxBins=2) collapsed to %d bin(s): %v", len(binnedTiesRight.BinBoundaries[0]), binnedTiesRight.BinBoundaries[0])
+	}
+
+	massiveTiesBoth := make([]float64, 1000)
+	for i := 0; i < 50; i++ {
+		massiveTiesBoth[i] = float64(i - 50)
+	}
+	for i := 950; i < 1000; i++ {
+		massiveTiesBoth[i] = float64(i - 949)
+	}
+	binnedTiesBoth := checkParity(t, "massive_ties_both_maxBins2", massiveTiesBoth, 2, 2)
+	if len(binnedTiesBoth.BinBoundaries[0]) != 2 {
+		t.Fatalf("massive ties both sides (maxBins=2) expected 2 bins, got %d: %v", len(binnedTiesBoth.BinBoundaries[0]), binnedTiesBoth.BinBoundaries[0])
+	}
+
+	// 7. agilecast critical contract: bimodal 495x1.0 + 5x1e6 -> exact [1.0, 1e6]
+	bimodal := make([]float64, 500)
+	for i := 0; i < 495; i++ {
+		bimodal[i] = 1.0
+	}
+	for i := 495; i < 500; i++ {
+		bimodal[i] = 1e6
+	}
+	binnedBimodal := checkParity(t, "agilecast_bimodal", bimodal, 256, 2)
+	gotBounds := binnedBimodal.BinBoundaries[0]
+	if len(gotBounds) != 2 || gotBounds[0] != 1.0 || gotBounds[1] != 1e6 {
+		t.Fatalf("agilecast bimodal contract failed: expected [1.0, 1e6], got %v", gotBounds)
 	}
 }

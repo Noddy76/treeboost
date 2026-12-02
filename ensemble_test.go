@@ -18,7 +18,9 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"strings"
 	"testing"
+	"unsafe"
 )
 
 func TestLightGBM_L2LeafReg_DivergencePrevention(t *testing.T) {
@@ -848,4 +850,822 @@ func FuzzColsampleFeatureSelection(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestLeafwiseSplitCandidateResult_CacheLayout(t *testing.T) {
+	if sz := unsafe.Sizeof(leafwiseSplitCandidateResult{}); sz > 32 {
+		t.Fatalf("leafwiseSplitCandidateResult size = %d bytes, want <= 32 bytes (half cache line)", sz)
+	}
+}
+
+func TestLeafwiseGBDT_TerminalLeafMatchesRoutedSamples(t *testing.T) {
+	routeToLeaf := func(nodes []Node, data ColumnarDataset, sampleIdx int) int {
+		curr := 0
+		for steps := 0; steps < len(nodes); steps++ {
+			node := nodes[curr]
+			if node.SplitFeature == -1 {
+				return curr
+			}
+			fVal := data.Features[node.SplitFeature*data.NumSamples+sampleIdx]
+			if fVal < node.SplitValue {
+				curr = node.LeftChild
+			} else {
+				curr = node.RightChild
+			}
+		}
+		return -1
+	}
+
+	verifyTrees := func(t *testing.T, name string, data ColumnarDataset, params LightGBMParams) {
+		t.Helper()
+		trees, baseVal := TrainLeafwiseGBDTColumnar(data, params)
+		if len(trees) == 0 {
+			t.Fatalf("%s: expected non-empty trees", name)
+		}
+
+		n := data.NumSamples
+		maxLeaf := resolveMaxLeafValue(params.MaxLeafValue)
+		preds := make([]float64, n)
+		for i := range preds {
+			preds[i] = baseVal
+		}
+		residuals := make([]float64, n)
+
+		for tIdx, tree := range trees {
+			for i := 0; i < n; i++ {
+				residuals[i] = data.Targets[i] - preds[i]
+			}
+			routed := make(map[int][]int)
+			for i := 0; i < n; i++ {
+				leafID := routeToLeaf(tree.Nodes, data, i)
+				if leafID < 0 || leafID >= len(tree.Nodes) || tree.Nodes[leafID].SplitFeature != -1 {
+					t.Fatalf("%s tree %d sample %d routed to invalid leaf %d", name, tIdx, i, leafID)
+				}
+				routed[leafID] = append(routed[leafID], i)
+			}
+
+			for nodeIdx, node := range tree.Nodes {
+				if node.SplitFeature != -1 {
+					continue
+				}
+				idxs := routed[nodeIdx]
+				if len(idxs) < params.MinChildSamples {
+					t.Fatalf("%s tree %d leaf %d has %d routed samples < MinChildSamples=%d",
+						name, tIdx, nodeIdx, len(idxs), params.MinChildSamples)
+				}
+
+				var wantLeaf float64
+				if params.LossFunction == LossPinball {
+					var sumW float64
+					vals := make([]float64, len(idxs))
+					ws := make([]float64, len(idxs))
+					for k, sIdx := range idxs {
+						vals[k] = residuals[sIdx]
+						ws[k] = data.Weights[sIdx]
+						sumW += data.Weights[sIdx]
+					}
+					if sumW+params.L2LeafReg > 1e-9 {
+						qVal := WeightedQuantile(vals, ws, params.Quantile)
+						wantLeaf = (sumW / (sumW + params.L2LeafReg)) * qVal
+					}
+				} else {
+					var sumW, sumWY float64
+					for _, sIdx := range idxs {
+						w := data.Weights[sIdx]
+						sumW += w
+						sumWY += w * residuals[sIdx]
+					}
+					if sumW+params.L2LeafReg > 1e-9 {
+						wantLeaf = sumWY / (sumW + params.L2LeafReg)
+					}
+				}
+				wantLeaf = clampLeafValue(wantLeaf, maxLeaf)
+				tol := 1e-9 * math.Max(1.0, math.Abs(wantLeaf))
+				if math.Abs(node.LeafValue-wantLeaf) > tol {
+					t.Fatalf("%s tree %d leaf %d: LeafValue=%v != routed exact=%v (nRouted=%d)",
+						name, tIdx, nodeIdx, node.LeafValue, wantLeaf, len(idxs))
+				}
+			}
+
+			for i := 0; i < n; i++ {
+				preds[i] += params.LearningRate * EvaluateTreeColumnar(tree.Nodes, data, i)
+			}
+		}
+	}
+
+	// 1. Continuous N=1000 with NaN, +Inf, -Inf, -0.0
+	const n = 1000
+	rng := rand.New(rand.NewSource(77))
+	features := make([]float64, 2*n)
+	targets := make([]float64, n)
+	weights := make([]float64, n)
+	negZero := math.Copysign(0.0, -1.0)
+	for i := 0; i < n; i++ {
+		x0 := float64(i)*0.1 - 50.0 + rng.NormFloat64()*0.05
+		x1 := rng.Float64()*20.0 - 10.0
+		switch i % 50 {
+		case 0:
+			x0 = math.NaN()
+		case 1:
+			x0 = math.Inf(1)
+		case 2:
+			x0 = math.Inf(-1)
+		case 3:
+			x0 = negZero
+		}
+		features[i] = x0
+		features[n+i] = x1
+		if math.IsNaN(x0) || math.IsInf(x0, 0) {
+			targets[i] = 5.0 + 0.5*x1
+		} else {
+			targets[i] = 2.0*x0 - 1.5*x1 + rng.NormFloat64()
+		}
+		weights[i] = 0.5 + rng.Float64()*2.0
+	}
+	contData := ColumnarDataset{
+		NumSamples:  n,
+		NumFeatures: 2,
+		Features:    features,
+		Targets:     targets,
+		Weights:     weights,
+	}
+	contData.Binned = QuantizeDataset(contData, 256)
+
+	verifyTrees(t, "continuous_MSE", contData, LightGBMParams{
+		MaxDepth:        5,
+		MaxLeaves:       15,
+		MinChildSamples: 20,
+		Estimators:      3,
+		LearningRate:    0.1,
+		L2LeafReg:       1.5,
+	})
+	verifyTrees(t, "continuous_Pinball_0.5", contData, LightGBMParams{
+		MaxDepth:        5,
+		MaxLeaves:       15,
+		MinChildSamples: 20,
+		Estimators:      3,
+		LearningRate:    0.1,
+		L2LeafReg:       1.5,
+		LossFunction:    LossPinball,
+		Quantile:        0.5,
+	})
+	verifyTrees(t, "continuous_Pinball_0.9", contData, LightGBMParams{
+		MaxDepth:        5,
+		MaxLeaves:       15,
+		MinChildSamples: 20,
+		Estimators:      3,
+		LearningRate:    0.1,
+		L2LeafReg:       1.5,
+		LossFunction:    LossPinball,
+		Quantile:        0.9,
+	})
+
+	// 2. Caller-supplied misaligned pre-binned BinnedDataset (Bins disagrees with raw Features)
+	const nMis = 100
+	misFeat := make([]float64, nMis)
+	misY := make([]float64, nMis)
+	misW := make([]float64, nMis)
+	misBins := make([]uint8, nMis)
+	for i := 0; i < nMis; i++ {
+		misFeat[i] = float64(i)
+		misY[i] = float64(i) * 3.0
+		misW[i] = 1.0
+		// Intentionally misassign samples 45..54 (raw values 45..54) to bin 0 even though midpoint is 50.0,
+		// and samples 0..2 to bin 1, so histogram counts/sums diverge from raw feature partition.
+		if i < 3 {
+			misBins[i] = 1
+		} else if i < 55 {
+			misBins[i] = 0
+		} else {
+			misBins[i] = 1
+		}
+	}
+	misData := ColumnarDataset{
+		NumSamples:  nMis,
+		NumFeatures: 1,
+		Features:    misFeat,
+		Targets:     misY,
+		Weights:     misW,
+		Binned: BinnedDataset{
+			NumSamples:    nMis,
+			NumFeatures:   1,
+			MaxBins:       2,
+			Bins:          misBins,
+			BinBoundaries: [][]float64{{0.0, 100.0}},
+			BinCounts:     []int{2},
+		},
+	}
+	verifyTrees(t, "misaligned_prebinned_MSE", misData, LightGBMParams{
+		MaxDepth:        3,
+		MaxLeaves:       8,
+		MinChildSamples: 10,
+		Estimators:      2,
+		LearningRate:    0.1,
+		L2LeafReg:       1.0,
+	})
+	verifyTrees(t, "misaligned_prebinned_Pinball", misData, LightGBMParams{
+		MaxDepth:        3,
+		MaxLeaves:       8,
+		MinChildSamples: 10,
+		Estimators:      2,
+		LearningRate:    0.1,
+		L2LeafReg:       1.0,
+		LossFunction:    LossPinball,
+		Quantile:        0.5,
+	})
+
+	// 3. Misaligned pre-binned matrix where histogram thinks minChildSamples=10 is met,
+	//    but raw feature split sends only 2 samples to left child -> must reject split and keep parent as leaf.
+	misSmallLeftBins := make([]uint8, nMis)
+	for i := 0; i < nMis; i++ {
+		if i < 50 {
+			misSmallLeftBins[i] = 0
+		} else {
+			misSmallLeftBins[i] = 1
+		}
+	}
+	misSmallLeftData := ColumnarDataset{
+		NumSamples:  nMis,
+		NumFeatures: 1,
+		Features:    misFeat, // 0..99
+		Targets:     misY,
+		Weights:     misW,
+		Binned: BinnedDataset{
+			NumSamples:    nMis,
+			NumFeatures:   1,
+			MaxBins:       2,
+			Bins:          misSmallLeftBins,
+			BinBoundaries: [][]float64{{0.0, 4.0}}, // midpoint 2.0 -> only raw values 0,1 (< 10) go left!
+			BinCounts:     []int{2},
+		},
+	}
+	verifyTrees(t, "misaligned_minchild_guard", misSmallLeftData, LightGBMParams{
+		MaxDepth:        3,
+		MaxLeaves:       8,
+		MinChildSamples: 10,
+		Estimators:      1,
+		LearningRate:    0.1,
+		L2LeafReg:       1.0,
+	})
+}
+
+func TestEarlyStopping_AllWorseningTruncatesToZero(t *testing.T) {
+	const n = 20
+	trainX := make([]FeatureVector, n)
+	trainY := make([]float64, n)
+	valX := make([]FeatureVector, n)
+	valY := make([]float64, n)
+	for i := 0; i < n; i++ {
+		x := float64(i)
+		trainX[i] = FeatureVector{Values: []float64{x}}
+		trainY[i] = 10.0 * x
+		valX[i] = FeatureVector{Values: []float64{x}}
+		// Strictly anti-correlated with identical mean/median -> every boosting step worsens validation loss.
+		valY[i] = 10.0 * float64(n-1-i)
+	}
+	trainData := ToColumnar(trainX, trainY, nil)
+	valData := ToColumnar(valX, valY, nil)
+
+	wantMean := 95.0 // mean of 0, 10, ..., 190
+	cases := []struct {
+		name         string
+		loss         string
+		quantile     float64
+		iters        int
+		patience     int
+		valData      ColumnarDataset
+		expectedBase float64
+	}{
+		{"MSE_standard", LossMSE, 0, 20, 5, valData, wantMean},
+		{"Pinball_standard", LossPinball, 0.5, 20, 5, valData, wantMean},
+		{"MSE_patience1_iters1", LossMSE, 0, 1, 1, valData, wantMean},
+		{"Pinball_patience1_iters1", LossPinball, 0.5, 1, 1, valData, wantMean},
+	}
+
+	for _, tc := range cases {
+		t.Run("Symmetric_"+tc.name, func(t *testing.T) {
+			trees, base := TrainSymmetricGBDTColumnar(trainData, CatBoostParams{
+				Depth:                 3,
+				Iterations:            tc.iters,
+				LearningRate:          0.2,
+				L2LeafReg:             1.0,
+				LossFunction:          tc.loss,
+				Quantile:              tc.quantile,
+				EarlyStoppingPatience: tc.patience,
+				ValidationData:        tc.valData,
+			})
+			if len(trees) != 0 {
+				t.Fatalf("expected 0 trees when every iteration worsens validation loss, got %d", len(trees))
+			}
+			if math.Abs(base-tc.expectedBase) > 1e-6 {
+				t.Fatalf("baseValue = %v, want %v", base, tc.expectedBase)
+			}
+		})
+		t.Run("Leafwise_"+tc.name, func(t *testing.T) {
+			trees, base := TrainLeafwiseGBDTColumnar(trainData, LightGBMParams{
+				MaxDepth:              3,
+				MaxLeaves:             8,
+				MinChildSamples:       2,
+				Estimators:            tc.iters,
+				LearningRate:          0.2,
+				L2LeafReg:             1.0,
+				LossFunction:          tc.loss,
+				Quantile:              tc.quantile,
+				EarlyStoppingPatience: tc.patience,
+				ValidationData:        tc.valData,
+			})
+			if len(trees) != 0 {
+				t.Fatalf("expected 0 trees when every iteration worsens validation loss, got %d", len(trees))
+			}
+			if math.Abs(base-tc.expectedBase) > 1e-6 {
+				t.Fatalf("baseValue = %v, want %v", base, tc.expectedBase)
+			}
+		})
+	}
+
+	// Flat validation loss (learning rate 0 -> identical validation loss every step) and NaN validation targets
+	nanValY := make([]float64, n)
+	for i := range nanValY {
+		nanValY[i] = math.NaN()
+	}
+	nanValData := ToColumnar(valX, nanValY, nil)
+
+	for _, tc := range []struct {
+		name    string
+		lr      float64
+		valData ColumnarDataset
+	}{
+		{"flat_val_loss_lr0", 0.0, valData},
+		{"nan_val_targets", 0.2, nanValData},
+	} {
+		t.Run("Symmetric_"+tc.name, func(t *testing.T) {
+			trees, _ := TrainSymmetricGBDTColumnar(trainData, CatBoostParams{
+				Depth:                 3,
+				Iterations:            10,
+				LearningRate:          tc.lr,
+				L2LeafReg:             1.0,
+				EarlyStoppingPatience: 3,
+				ValidationData:        tc.valData,
+			})
+			if len(trees) != 0 {
+				t.Fatalf("%s: expected 0 trees, got %d", tc.name, len(trees))
+			}
+		})
+		t.Run("Leafwise_"+tc.name, func(t *testing.T) {
+			trees, _ := TrainLeafwiseGBDTColumnar(trainData, LightGBMParams{
+				MaxDepth:              3,
+				MaxLeaves:             8,
+				MinChildSamples:       2,
+				Estimators:            10,
+				LearningRate:          tc.lr,
+				L2LeafReg:             1.0,
+				EarlyStoppingPatience: 3,
+				ValidationData:        tc.valData,
+			})
+			if len(trees) != 0 {
+				t.Fatalf("%s: expected 0 trees, got %d", tc.name, len(trees))
+			}
+		})
+	}
+}
+
+func TestEarlyStopping_NonExhaustedPatienceTruncatesAtBestIter(t *testing.T) {
+	rng := rand.New(rand.NewSource(101))
+	const nTrain = 80
+	const nVal = 60
+	const nFeatures = 4
+
+	makeNoisy := func(n int) ([]FeatureVector, []float64) {
+		X := make([]FeatureVector, n)
+		Y := make([]float64, n)
+		for i := 0; i < n; i++ {
+			vals := make([]float64, nFeatures)
+			for f := 0; f < nFeatures; f++ {
+				vals[f] = rng.Float64()*4.0 - 2.0
+			}
+			X[i] = FeatureVector{Values: vals}
+			Y[i] = 3.0*vals[0] + rng.NormFloat64()*3.0
+		}
+		return X, Y
+	}
+	trainX, trainY := makeNoisy(nTrain)
+	valX, valY := makeNoisy(nVal)
+	trainData := ToColumnar(trainX, trainY, nil)
+	valData := ToColumnar(valX, valY, nil)
+
+	findBestPrefix := func(trees []Tree, base, lr float64, isPinball bool, q float64) int {
+		valPreds := make([]float64, valData.NumSamples)
+		for i := range valPreds {
+			valPreds[i] = base
+		}
+		// Ensure uniform weights matching resolveValidationColumnar
+		vd := valData
+		vd.Weights = make([]float64, vd.NumSamples)
+		for i := range vd.Weights {
+			vd.Weights[i] = 1.0
+		}
+		bestLoss := computeValidationLoss(vd, valPreds, isPinball, q)
+		bestIter := -1
+		for m, tr := range trees {
+			for i := 0; i < vd.NumSamples; i++ {
+				valPreds[i] += lr * EvaluateTreeColumnar(tr.Nodes, vd, i)
+			}
+			loss := computeValidationLoss(vd, valPreds, isPinball, q)
+			if loss < bestLoss-1e-12 {
+				bestLoss = loss
+				bestIter = m
+			}
+		}
+		return bestIter
+	}
+
+	const budget = 15
+	const hugePatience = 50 // > budget so break never fires
+
+	for _, lossFn := range []string{LossMSE, LossPinball} {
+		isPinball := lossFn == LossPinball
+		q := 0.5
+		if !isPinball {
+			q = 0.0
+		}
+
+		// Symmetric GBDT
+		cbBaseParams := CatBoostParams{
+			Depth:        5,
+			Iterations:   budget,
+			LearningRate: 0.5,
+			L2LeafReg:    0.1,
+			LossFunction: lossFn,
+			Quantile:     q,
+		}
+		fullCB, baseCB := TrainSymmetricGBDTColumnar(trainData, cbBaseParams)
+		wantBestCB := findBestPrefix(fullCB, baseCB, cbBaseParams.LearningRate, isPinball, q)
+		if wantBestCB < 0 || wantBestCB >= budget-1 {
+			t.Fatalf("Symmetric %s: test setup did not produce interior bestIter (got %d for budget %d)", lossFn, wantBestCB, budget)
+		}
+		cbESParams := cbBaseParams
+		cbESParams.EarlyStoppingPatience = hugePatience
+		cbESParams.ValidationData = valData
+		esCB, _ := TrainSymmetricGBDTColumnar(trainData, cbESParams)
+		if len(esCB) != wantBestCB+1 {
+			t.Fatalf("Symmetric %s: non-exhausted patience returned %d trees, want %d (bestIter=%d)",
+				lossFn, len(esCB), wantBestCB+1, wantBestCB)
+		}
+
+		// Leafwise GBDT
+		lgbBaseParams := LightGBMParams{
+			MaxDepth:        5,
+			MaxLeaves:       16,
+			MinChildSamples: 2,
+			Estimators:      budget,
+			LearningRate:    0.5,
+			L2LeafReg:       0.1,
+			LossFunction:    lossFn,
+			Quantile:        q,
+		}
+		fullLGB, baseLGB := TrainLeafwiseGBDTColumnar(trainData, lgbBaseParams)
+		wantBestLGB := findBestPrefix(fullLGB, baseLGB, lgbBaseParams.LearningRate, isPinball, q)
+		if wantBestLGB < 0 || wantBestLGB >= budget-1 {
+			t.Fatalf("Leafwise %s: test setup did not produce interior bestIter (got %d for budget %d)", lossFn, wantBestLGB, budget)
+		}
+		lgbESParams := lgbBaseParams
+		lgbESParams.EarlyStoppingPatience = hugePatience
+		lgbESParams.ValidationData = valData
+		esLGB, _ := TrainLeafwiseGBDTColumnar(trainData, lgbESParams)
+		if len(esLGB) != wantBestLGB+1 {
+			t.Fatalf("Leafwise %s: non-exhausted patience returned %d trees, want %d (bestIter=%d)",
+				lossFn, len(esLGB), wantBestLGB+1, wantBestLGB)
+		}
+	}
+
+	// Boundary case: bestIter == 0 (iter 0 hits exact val loss 0.0, all subsequent iters overshoot)
+	b0X := []FeatureVector{
+		{Values: []float64{0.0}},
+		{Values: []float64{1.0}},
+		{Values: []float64{2.0}},
+		{Values: []float64{3.0}},
+	}
+	b0TrainData := ToColumnar(b0X, []float64{0.0, 0.0, 100.0, 100.0}, nil)
+	b0ValData := ToColumnar(b0X, []float64{40.0, 40.0, 60.0, 60.0}, nil)
+	for _, patience := range []int{3, 50} {
+		cbB0, _ := TrainSymmetricGBDTColumnar(b0TrainData, CatBoostParams{
+			Depth:                 1,
+			Iterations:            10,
+			LearningRate:          0.2,
+			L2LeafReg:             0.0,
+			EarlyStoppingPatience: patience,
+			ValidationData:        b0ValData,
+		})
+		if len(cbB0) != 1 {
+			t.Fatalf("Symmetric bestIter==0 (patience=%d): got %d trees, want 1", patience, len(cbB0))
+		}
+		lgbB0, _ := TrainLeafwiseGBDTColumnar(b0TrainData, LightGBMParams{
+			MaxDepth:              1,
+			MaxLeaves:             2,
+			MinChildSamples:       1,
+			Estimators:            10,
+			LearningRate:          0.2,
+			L2LeafReg:             0.0,
+			EarlyStoppingPatience: patience,
+			ValidationData:        b0ValData,
+		})
+		if len(lgbB0) != 1 {
+			t.Fatalf("Leafwise bestIter==0 (patience=%d): got %d trees, want 1", patience, len(lgbB0))
+		}
+	}
+
+	// Boundary case: bestIter == Iterations-1 (monotonically improving validation loss with small LR)
+	cleanX := make([]FeatureVector, 40)
+	cleanY := make([]float64, 40)
+	for i := 0; i < 40; i++ {
+		cleanX[i] = FeatureVector{Values: []float64{float64(i)}}
+		cleanY[i] = float64(i) * 2.0
+	}
+	cleanData := ToColumnar(cleanX, cleanY, nil)
+	cbClean, _ := TrainSymmetricGBDTColumnar(cleanData, CatBoostParams{
+		Depth:                 3,
+		Iterations:            5,
+		LearningRate:          0.05,
+		L2LeafReg:             1.0,
+		EarlyStoppingPatience: 50,
+		ValidationData:        cleanData,
+	})
+	if len(cbClean) != 5 {
+		t.Fatalf("Symmetric monotonic improvement: expected 5 trees (bestIter==Iterations-1), got %d", len(cbClean))
+	}
+	lgbClean, _ := TrainLeafwiseGBDTColumnar(cleanData, LightGBMParams{
+		MaxDepth:              3,
+		MaxLeaves:             8,
+		MinChildSamples:       2,
+		Estimators:            5,
+		LearningRate:          0.05,
+		L2LeafReg:             1.0,
+		EarlyStoppingPatience: 50,
+		ValidationData:        cleanData,
+	})
+	if len(lgbClean) != 5 {
+		t.Fatalf("Leafwise monotonic improvement: expected 5 trees (bestIter==Estimators-1), got %d", len(lgbClean))
+	}
+}
+
+func TestTrainEnsembleColumnar_WeightNormalizationAndValidation(t *testing.T) {
+	const n = 40
+	X := make([]FeatureVector, n)
+	YConst := make([]float64, n)
+	YLin := make([]float64, n)
+	for i := 0; i < n; i++ {
+		X[i] = FeatureVector{Values: []float64{float64(i)}}
+		YConst[i] = 42.0
+		YLin[i] = 10.0 + 2.0*float64(i)
+	}
+	constData := ToColumnar(X, YConst, nil)
+	linData := ToColumnar(X, YLin, nil)
+
+	// 1. ExtraTrees.Estimators = 0 on DefaultEnsembleConfig must NOT silently under-predict by 33%
+	cfgNoET := DefaultEnsembleConfig()
+	cfgNoET.CatBoost.Iterations = 10
+	cfgNoET.LightGBM.Estimators = 10
+	cfgNoET.ExtraTrees.Estimators = 0
+	mNoET := TrainEnsembleColumnar(constData, cfgNoET)
+	if pred := mNoET.Predict([]float64{20.0}); math.Abs(pred-42.0) > 1e-6 {
+		t.Fatalf("ExtraTrees.Estimators=0 on constant 42.0: got %v, want 42.0", pred)
+	}
+
+	// 2. Disabling CatBoost (Iterations=0) while LightGBM is active must zero cbW (no shrinkage to constant cbBase)
+	cfgOnlyLGB := DefaultEnsembleConfig()
+	cfgOnlyLGB.CatBoost.Iterations = 0
+	cfgOnlyLGB.LightGBM.Estimators = 30
+	cfgOnlyLGB.LightGBM.MinChildSamples = 2
+	cfgOnlyLGB.LightGBM.LearningRate = 0.1
+	cfgOnlyLGB.ExtraTrees.Estimators = 0
+	mOnlyLGB := TrainEnsembleColumnar(linData, cfgOnlyLGB)
+
+	pureLGBTrees, pureLGBBase := TrainLeafwiseGBDTColumnar(linData, cfgOnlyLGB.LightGBM)
+	pureLGB := &Model{BaseValue: pureLGBBase, Trees: pureLGBTrees, LearningRate: cfgOnlyLGB.LightGBM.LearningRate}
+	for _, x := range []float64{0.0, 15.0, 39.0} {
+		got := mOnlyLGB.Predict([]float64{x})
+		want := pureLGB.Predict([]float64{x})
+		if math.Abs(got-want) > 1e-6 {
+			t.Fatalf("disabled CatBoost at x=%v: ensemble=%v != pure LightGBM=%v", x, got, want)
+		}
+	}
+
+	// 3. Disabling LightGBM (Estimators=0) while CatBoost is active must zero lgbW
+	cfgOnlyCB := DefaultEnsembleConfig()
+	cfgOnlyCB.CatBoost.Iterations = 30
+	cfgOnlyCB.CatBoost.LearningRate = 0.1
+	cfgOnlyCB.LightGBM.Estimators = 0
+	cfgOnlyCB.ExtraTrees.Estimators = 0
+	mOnlyCB := TrainEnsembleColumnar(linData, cfgOnlyCB)
+
+	pureCBTrees, pureCBBase := TrainSymmetricGBDTColumnar(linData, cfgOnlyCB.CatBoost)
+	pureCB := &Model{BaseValue: pureCBBase, Trees: pureCBTrees, LearningRate: cfgOnlyCB.CatBoost.LearningRate}
+	for _, x := range []float64{0.0, 15.0, 39.0} {
+		got := mOnlyCB.Predict([]float64{x})
+		want := pureCB.Predict([]float64{x})
+		if math.Abs(got-want) > 1e-6 {
+			t.Fatalf("disabled LightGBM at x=%v: ensemble=%v != pure CatBoost=%v", x, got, want)
+		}
+	}
+
+	// 4. Only ExtraTrees active -> BaseValue == 0 and matches pure ExtraTrees average
+	cfgOnlyET := DefaultEnsembleConfig()
+	cfgOnlyET.CatBoost.Iterations = 0
+	cfgOnlyET.LightGBM.Estimators = 0
+	cfgOnlyET.ExtraTrees.Estimators = 15
+	cfgOnlyET.ExtraTrees.MinSamplesLeaf = 2
+	mOnlyET := TrainEnsembleColumnar(constData, cfgOnlyET)
+	if mOnlyET.BaseValue != 0.0 {
+		t.Fatalf("only ExtraTrees active: BaseValue=%v, want 0.0", mOnlyET.BaseValue)
+	}
+	if pred := mOnlyET.Predict([]float64{20.0}); math.Abs(pred-42.0) > 1e-6 {
+		t.Fatalf("only ExtraTrees active on constant 42.0: got %v, want 42.0", pred)
+	}
+
+	// 5. All three components disabled (<=0 estimators) -> preserves constant baseValue predictor
+	cfgAllOff := DefaultEnsembleConfig()
+	cfgAllOff.CatBoost.Iterations = 0
+	cfgAllOff.LightGBM.Estimators = 0
+	cfgAllOff.ExtraTrees.Estimators = 0
+	mAllOff := TrainEnsembleColumnar(constData, cfgAllOff)
+	if len(mAllOff.Trees) != 0 {
+		t.Fatalf("all components disabled: expected 0 trees, got %d", len(mAllOff.Trees))
+	}
+	if pred := mAllOff.Predict([]float64{20.0}); math.Abs(pred-42.0) > 1e-6 {
+		t.Fatalf("all components disabled on constant 42.0: got %v, want 42.0", pred)
+	}
+
+	// 6. Extreme & non-unit weight normalization (overflow/underflow safe)
+	for _, tc := range []struct {
+		name string
+		w    [3]float64
+		et   int
+	}{
+		{"unit_1_1_1", [3]float64{1.0, 1.0, 1.0}, 5},
+		{"overflow_1e308", [3]float64{1e308, 1e308, 0.0}, 0},
+		{"underflow_1e-308", [3]float64{1e-308, 1e-308, 0.0}, 0},
+		{"subnormal_5e-324", [3]float64{math.SmallestNonzeroFloat64, math.SmallestNonzeroFloat64, 0.0}, 0},
+		{"negzero_mixed", [3]float64{math.Copysign(0.0, -1.0), 1.0, 0.0}, 0},
+	} {
+		cfg := DefaultEnsembleConfig()
+		cfg.CatBoostWeight = tc.w[0]
+		cfg.LightGBMWeight = tc.w[1]
+		cfg.ExtraTreesWeight = tc.w[2]
+		cfg.CatBoost.Iterations = 5
+		cfg.LightGBM.Estimators = 5
+		cfg.ExtraTrees.Estimators = tc.et
+		m := TrainEnsembleColumnar(constData, cfg)
+		pred := m.Predict([]float64{20.0})
+		if math.IsNaN(pred) || math.IsInf(pred, 0) || math.Abs(pred-42.0) > 1e-6 {
+			t.Fatalf("%s: expected unbiased prediction 42.0, got %v", tc.name, pred)
+		}
+	}
+
+	// 7. All-zero weights [0,0,0] and [-0.0,-0.0,-0.0] must NOT panic and must output 0.0 (agilecast contract)
+	for _, z := range []float64{0.0, math.Copysign(0.0, -1.0)} {
+		cfgZero := DefaultEnsembleConfig()
+		cfgZero.CatBoostWeight = z
+		cfgZero.LightGBMWeight = z
+		cfgZero.ExtraTreesWeight = z
+		cfgZero.CatBoost.Iterations = 5
+		cfgZero.LightGBM.Estimators = 5
+		cfgZero.ExtraTrees.Estimators = 5
+		mZero := TrainEnsembleColumnar(constData, cfgZero)
+		if pred := mZero.Predict([]float64{20.0}); pred != 0.0 {
+			t.Fatalf("all-zero weights (%v): expected prediction 0.0, got %v", z, pred)
+		}
+	}
+
+	// 8. LearningRate == 0.0 is allowed (no panic)
+	cfgLR0 := DefaultEnsembleConfig()
+	cfgLR0.CatBoost.Iterations = 5
+	cfgLR0.CatBoost.LearningRate = 0.0
+	cfgLR0.LightGBM.Estimators = 5
+	cfgLR0.LightGBM.LearningRate = 0.0
+	cfgLR0.ExtraTrees.Estimators = 0
+	mLR0 := TrainEnsembleColumnar(constData, cfgLR0)
+	if pred := mLR0.Predict([]float64{20.0}); math.Abs(pred-42.0) > 1e-6 {
+		t.Fatalf("LearningRate=0.0: expected base prediction 42.0, got %v", pred)
+	}
+
+	// 9. Unknown LossFunction must panic (including case mismatches "Pinball"/"MSE")
+	for _, badLoss := range []string{"Pinball", "MSE", "pinbal", "huber"} {
+		assertPanics(t, "EnsembleConfig.LossFunction="+badLoss, func() {
+			cfg := DefaultEnsembleConfig()
+			cfg.LossFunction = badLoss
+			TrainEnsembleColumnar(constData, cfg)
+		})
+		assertPanics(t, "CatBoost.LossFunction="+badLoss, func() {
+			cfg := DefaultEnsembleConfig()
+			cfg.CatBoost.LossFunction = badLoss
+			TrainEnsembleColumnar(constData, cfg)
+		})
+		assertPanics(t, "LightGBM.LossFunction="+badLoss, func() {
+			cfg := DefaultEnsembleConfig()
+			cfg.LightGBM.LossFunction = badLoss
+			TrainEnsembleColumnar(constData, cfg)
+		})
+		assertPanics(t, "ExtraTrees.LossFunction="+badLoss, func() {
+			cfg := DefaultEnsembleConfig()
+			cfg.ExtraTrees.LossFunction = badLoss
+			TrainEnsembleColumnar(constData, cfg)
+		})
+		assertPanics(t, "TrainSymmetricGBDTColumnar LossFunction="+badLoss, func() {
+			TrainSymmetricGBDTColumnar(constData, CatBoostParams{LossFunction: badLoss, Iterations: 1, LearningRate: 0.1})
+		})
+		assertPanics(t, "TrainLeafwiseGBDTColumnar LossFunction="+badLoss, func() {
+			TrainLeafwiseGBDTColumnar(constData, LightGBMParams{LossFunction: badLoss, Estimators: 1, LearningRate: 0.1})
+		})
+		assertPanics(t, "TrainExtraTreesColumnar LossFunction="+badLoss, func() {
+			TrainExtraTreesColumnar(constData, ExtraTreesParams{LossFunction: badLoss, Estimators: 1})
+		})
+	}
+
+	// 10. Negative, NaN, and +/-Inf ensemble weights must panic
+	badFloats := []float64{-1e-15, -1.0, math.NaN(), math.Inf(1), math.Inf(-1)}
+	for _, badW := range badFloats {
+		assertPanics(t, fmt.Sprintf("CatBoostWeight=%v", badW), func() {
+			cfg := DefaultEnsembleConfig()
+			cfg.CatBoostWeight = badW
+			TrainEnsembleColumnar(constData, cfg)
+		})
+		assertPanics(t, fmt.Sprintf("LightGBMWeight=%v", badW), func() {
+			cfg := DefaultEnsembleConfig()
+			cfg.LightGBMWeight = badW
+			TrainEnsembleColumnar(constData, cfg)
+		})
+		assertPanics(t, fmt.Sprintf("ExtraTreesWeight=%v", badW), func() {
+			cfg := DefaultEnsembleConfig()
+			cfg.ExtraTreesWeight = badW
+			TrainEnsembleColumnar(constData, cfg)
+		})
+	}
+
+	// 11. Negative, NaN, and +/-Inf LearningRate must panic
+	for _, badLR := range badFloats {
+		assertPanics(t, fmt.Sprintf("Ensemble CatBoost.LearningRate=%v", badLR), func() {
+			cfg := DefaultEnsembleConfig()
+			cfg.CatBoost.LearningRate = badLR
+			TrainEnsembleColumnar(constData, cfg)
+		})
+		assertPanics(t, fmt.Sprintf("Ensemble LightGBM.LearningRate=%v", badLR), func() {
+			cfg := DefaultEnsembleConfig()
+			cfg.LightGBM.LearningRate = badLR
+			TrainEnsembleColumnar(constData, cfg)
+		})
+		assertPanics(t, fmt.Sprintf("Standalone Symmetric LearningRate=%v", badLR), func() {
+			TrainSymmetricGBDTColumnar(constData, CatBoostParams{Iterations: 1, LearningRate: badLR})
+		})
+		assertPanics(t, fmt.Sprintf("Standalone Leafwise LearningRate=%v", badLR), func() {
+			TrainLeafwiseGBDTColumnar(constData, LightGBMParams{Estimators: 1, LearningRate: badLR})
+		})
+	}
+
+	// 12. Preserve exact panic substring for early stopping patience (agilecast contract)
+	func() {
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatalf("expected panic for negative early stopping patience")
+			}
+			msg := fmt.Sprint(r)
+			if !strings.Contains(msg, "treeboost: invalid early stopping patience") {
+				t.Fatalf("panic message %q missing required substring %q", msg, "treeboost: invalid early stopping patience")
+			}
+		}()
+		cfg := DefaultEnsembleConfig()
+		cfg.EarlyStoppingPatience = -1
+		TrainEnsembleColumnar(constData, cfg)
+	}()
+
+	// 13. Direct checks on error-returning validators and normalizeEnsembleWeights
+	if err := validateEnsembleConfigErr(DefaultEnsembleConfig()); err != nil {
+		t.Fatalf("DefaultEnsembleConfig unexpectedly failed validation: %v", err)
+	}
+	badCfg := DefaultEnsembleConfig()
+	badCfg.CatBoostWeight = -1e-15
+	if err := validateEnsembleConfigErr(badCfg); err == nil {
+		t.Fatalf("validateEnsembleConfigErr accepted negative weight")
+	}
+
+	cbW, lgbW, etW := normalizeEnsembleWeights(1.0/3.0, 1.0/3.0, 1.0/3.0, 10, 10, 10)
+	if cbW != 1.0/3.0 || lgbW != 1.0/3.0 || etW != 1.0/3.0 {
+		t.Fatalf("unit-sum weights not preserved bit-exact: got (%v, %v, %v)", cbW, lgbW, etW)
+	}
+	cbW, lgbW, etW = normalizeEnsembleWeights(1e308, 1e308, 0.0, 10, 10, 0)
+	if cbW != 0.5 || lgbW != 0.5 || etW != 0.0 {
+		t.Fatalf("[1e308, 1e308, 0] normalized to (%v, %v, %v), want (0.5, 0.5, 0)", cbW, lgbW, etW)
+	}
+	cbW, lgbW, etW = normalizeEnsembleWeights(1e-308, 1e-308, 0.0, 10, 10, 0)
+	if cbW != 0.5 || lgbW != 0.5 || etW != 0.0 {
+		t.Fatalf("[1e-308, 1e-308, 0] normalized to (%v, %v, %v), want (0.5, 0.5, 0)", cbW, lgbW, etW)
+	}
+	cbW, lgbW, etW = normalizeEnsembleWeights(0.0, 0.0, 0.0, 10, 10, 10)
+	if cbW != 0.0 || lgbW != 0.0 || etW != 0.0 {
+		t.Fatalf("[0, 0, 0] normalized to (%v, %v, %v), want (0, 0, 0)", cbW, lgbW, etW)
+	}
+	cbW, lgbW, etW = normalizeEnsembleWeights(1.0/3.0, 1.0/3.0, 1.0/3.0, 0, 0, 0)
+	if cbW != 0.5 || lgbW != 0.5 || etW != 0.0 {
+		t.Fatalf("all-disabled default weights normalized to (%v, %v, %v), want (0.5, 0.5, 0)", cbW, lgbW, etW)
+	}
 }
