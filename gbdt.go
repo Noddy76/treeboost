@@ -110,7 +110,7 @@ func validateLearningRate(name string, lr float64) {
 	}
 }
 
-// resolveValidationColumnar prepares a validation ColumnarDataset from either params.ValidationData or params.ValidationX/Y/W.
+// resolveValidationColumnar prepares an unbinned validation ColumnarDataset from either params.ValidationData or params.ValidationX/Y/W.
 func resolveValidationColumnar(data ColumnarDataset, valData ColumnarDataset, valX []FeatureVector, valY []float64, valW []float64) ColumnarDataset {
 	if valData.NumSamples > 0 && len(valData.Targets) == valData.NumSamples {
 		if len(valData.Weights) == 0 {
@@ -123,7 +123,7 @@ func resolveValidationColumnar(data ColumnarDataset, valData ColumnarDataset, va
 		return valData
 	}
 	if len(valX) > 0 && len(valY) == len(valX) {
-		vd := ToColumnar(valX, valY, valW)
+		vd := toColumnarUnbinned(valX, valY, valW)
 		if len(vd.Weights) == 0 && vd.NumSamples > 0 {
 			weights := make([]float64, vd.NumSamples)
 			for i := range weights {
@@ -134,6 +134,43 @@ func resolveValidationColumnar(data ColumnarDataset, valData ColumnarDataset, va
 		return vd
 	}
 	return ColumnarDataset{NumSamples: 0}
+}
+
+func hasPopulatedValidationData(d ColumnarDataset) bool {
+	return d.NumSamples != 0 || d.NumFeatures != 0 ||
+		len(d.Features) > 0 || len(d.Targets) > 0 || len(d.Weights) > 0 ||
+		hasPopulatedBinned(d.Binned)
+}
+
+// validateValidationInputsErr validates columnar and row-oriented validation inputs and,
+// when expectedFeatures >= 0, ensures validation feature widths match training data.
+func validateValidationInputsErr(valData ColumnarDataset, valX []FeatureVector, valY []float64, valW []float64, expectedFeatures int) error {
+	if hasPopulatedValidationData(valData) {
+		if err := validateColumnarDatasetErr(valData, false); err != nil {
+			return fmt.Errorf("treeboost: invalid validation data: %w", err)
+		}
+		if valData.NumSamples > 0 && expectedFeatures >= 0 && valData.NumFeatures != expectedFeatures {
+			return fmt.Errorf("treeboost: validation NumFeatures %d != training NumFeatures %d", valData.NumFeatures, expectedFeatures)
+		}
+	}
+	if len(valX) != len(valY) {
+		return fmt.Errorf("treeboost: validation length mismatch: len(ValidationX)=%d != len(ValidationY)=%d", len(valX), len(valY))
+	}
+	if len(valW) > 0 && len(valW) != len(valY) {
+		return fmt.Errorf("treeboost: validation length mismatch: len(ValidationW)=%d != len(ValidationY)=%d", len(valW), len(valY))
+	}
+	if len(valX) > 0 {
+		nFeatures := len(valX[0].Values)
+		if expectedFeatures >= 0 && nFeatures != expectedFeatures {
+			return fmt.Errorf("treeboost: validation feature count %d != training NumFeatures %d", nFeatures, expectedFeatures)
+		}
+		for i := 1; i < len(valX); i++ {
+			if len(valX[i].Values) != nFeatures {
+				return fmt.Errorf("treeboost: validation row %d feature count %d != %d", i, len(valX[i].Values), nFeatures)
+			}
+		}
+	}
+	return nil
 }
 
 // computeValidationLoss evaluates either Pinball loss or MSE over validation predictions.
@@ -283,6 +320,13 @@ func trainBoostedTreesColumnar(data ColumnarDataset, cfg boostedLoopConfig) ([]T
 	colsampleByNode := resolveColsample("colsample_bynode", cfg.colsampleByNode)
 
 	data = prepareColumnarDataset(data, true)
+	expectedValFeatures := -1
+	if data.NumSamples > 0 {
+		expectedValFeatures = data.NumFeatures
+	}
+	if err := validateValidationInputsErr(cfg.validationData, cfg.validationX, cfg.validationY, cfg.validationW, expectedValFeatures); err != nil {
+		panic(err.Error())
+	}
 	n := data.NumSamples
 	if n == 0 {
 		return nil, 0.0

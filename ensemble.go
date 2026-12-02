@@ -99,9 +99,10 @@ func ScaleTreeLeavesInPlace(tree *Tree, factor float64) {
 	}
 }
 
-// validateEnsembleConfigErr validates ensemble loss functions, weights, learning rates,
-// early stopping patience, and feature subsampling settings, returning a descriptive error if invalid.
-func validateEnsembleConfigErr(config EnsembleConfig) error {
+// validateEnsembleConfigForFeaturesErr validates ensemble loss functions, weights, learning rates,
+// early stopping patience, feature subsampling settings, and top-level/nested validation inputs.
+// When expectedFeatures >= 0, populated validation datasets must match expectedFeatures.
+func validateEnsembleConfigForFeaturesErr(config EnsembleConfig, expectedFeatures int) error {
 	if err := validateLossFunctionErr(config.LossFunction, config.Quantile); err != nil {
 		return err
 	}
@@ -156,7 +157,22 @@ func validateEnsembleConfigErr(config EnsembleConfig) error {
 	if err := validateColsampleErr("colsample_bynode", config.LightGBM.ColsampleByNode); err != nil {
 		return err
 	}
+	if err := validateValidationInputsErr(config.ValidationData, config.ValidationX, config.ValidationY, config.ValidationW, expectedFeatures); err != nil {
+		return err
+	}
+	if err := validateValidationInputsErr(config.CatBoost.ValidationData, config.CatBoost.ValidationX, config.CatBoost.ValidationY, config.CatBoost.ValidationW, expectedFeatures); err != nil {
+		return err
+	}
+	if err := validateValidationInputsErr(config.LightGBM.ValidationData, config.LightGBM.ValidationX, config.LightGBM.ValidationY, config.LightGBM.ValidationW, expectedFeatures); err != nil {
+		return err
+	}
 	return nil
+}
+
+// validateEnsembleConfigErr validates ensemble loss functions, weights, learning rates,
+// early stopping patience, feature subsampling settings, and validation inputs, returning a descriptive error if invalid.
+func validateEnsembleConfigErr(config EnsembleConfig) error {
+	return validateEnsembleConfigForFeaturesErr(config, -1)
 }
 
 // validateEnsembleConfig fails fast on invalid ensemble hyperparameters.
@@ -241,7 +257,7 @@ func clampSubModelMaxLeaf(subMax, maxLeaf float64) float64 {
 	return subMax
 }
 
-func resolveEnsembleSubConfigs(config EnsembleConfig) (CatBoostParams, LightGBMParams, ExtraTreesParams, float64) {
+func resolveEnsembleSubConfigs(config EnsembleConfig, sharedValData ColumnarDataset) (CatBoostParams, LightGBMParams, ExtraTreesParams, float64) {
 	if config.LossFunction == LossPinball {
 		if config.CatBoost.LossFunction == "" {
 			config.CatBoost.LossFunction = LossPinball
@@ -260,7 +276,8 @@ func resolveEnsembleSubConfigs(config EnsembleConfig) (CatBoostParams, LightGBMP
 	lgbParams := config.LightGBM
 	etParams := config.ExtraTrees
 
-	// Propagate EnsembleConfig level colsample and early stopping parameters if not explicitly set on sub-models
+	// Propagate EnsembleConfig level colsample and early stopping parameters if not explicitly set on sub-models.
+	// Only resolved unbinned sharedValData is propagated (never raw ValidationX/Y/W).
 	if cbParams.ColsampleByTree <= 0.0 && config.ColsampleByTree > 0.0 {
 		cbParams.ColsampleByTree = config.ColsampleByTree
 	}
@@ -270,13 +287,8 @@ func resolveEnsembleSubConfigs(config EnsembleConfig) (CatBoostParams, LightGBMP
 	if cbParams.EarlyStoppingPatience <= 0 && config.EarlyStoppingPatience > 0 {
 		cbParams.EarlyStoppingPatience = config.EarlyStoppingPatience
 	}
-	if cbParams.ValidationData.NumSamples == 0 && config.ValidationData.NumSamples > 0 {
-		cbParams.ValidationData = config.ValidationData
-	}
-	if len(cbParams.ValidationX) == 0 && len(config.ValidationX) > 0 {
-		cbParams.ValidationX = config.ValidationX
-		cbParams.ValidationY = config.ValidationY
-		cbParams.ValidationW = config.ValidationW
+	if cbParams.ValidationData.NumSamples == 0 && len(cbParams.ValidationX) == 0 && sharedValData.NumSamples > 0 {
+		cbParams.ValidationData = sharedValData
 	}
 
 	if lgbParams.ColsampleByTree <= 0.0 && config.ColsampleByTree > 0.0 {
@@ -288,13 +300,8 @@ func resolveEnsembleSubConfigs(config EnsembleConfig) (CatBoostParams, LightGBMP
 	if lgbParams.EarlyStoppingPatience <= 0 && config.EarlyStoppingPatience > 0 {
 		lgbParams.EarlyStoppingPatience = config.EarlyStoppingPatience
 	}
-	if lgbParams.ValidationData.NumSamples == 0 && config.ValidationData.NumSamples > 0 {
-		lgbParams.ValidationData = config.ValidationData
-	}
-	if len(lgbParams.ValidationX) == 0 && len(config.ValidationX) > 0 {
-		lgbParams.ValidationX = config.ValidationX
-		lgbParams.ValidationY = config.ValidationY
-		lgbParams.ValidationW = config.ValidationW
+	if lgbParams.ValidationData.NumSamples == 0 && len(lgbParams.ValidationX) == 0 && sharedValData.NumSamples > 0 {
+		lgbParams.ValidationData = sharedValData
 	}
 
 	maxLeaf := resolveMaxLeafValue(config.MaxLeafValue)
@@ -328,8 +335,14 @@ func scaleAndAppendTrees(dst, src []Tree, factor, maxLeaf float64) []Tree {
 func TrainEnsembleColumnar(data ColumnarDataset, config EnsembleConfig) *Model {
 	validateEnsembleConfig(config)
 	data = prepareColumnarDataset(data, true)
+	if data.NumSamples > 0 {
+		if err := validateEnsembleConfigForFeaturesErr(config, data.NumFeatures); err != nil {
+			panic(err.Error())
+		}
+	}
 
-	cbParams, lgbParams, etParams, maxLeaf := resolveEnsembleSubConfigs(config)
+	sharedValData := resolveValidationColumnar(data, config.ValidationData, config.ValidationX, config.ValidationY, config.ValidationW)
+	cbParams, lgbParams, etParams, maxLeaf := resolveEnsembleSubConfigs(config, sharedValData)
 
 	cbW, lgbW, etW := normalizeEnsembleWeights(
 		config.CatBoostWeight, config.LightGBMWeight, config.ExtraTreesWeight,

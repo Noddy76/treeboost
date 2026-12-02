@@ -340,6 +340,6 @@ func TrainExtraTrees(X []FeatureVector, Y []float64, W []float64, params ExtraTr
 	if len(W) > 0 && len(W) != len(Y) {
 		panic(fmt.Sprintf("treeboost: length mismatch: len(W)=%d != len(Y)=%d", len(W), len(Y)))
 	}
-	data := ToColumnar(X, Y, W)
+	data := toColumnarUnbinned(X, Y, W)
 	return TrainExtraTreesColumnar(data, params)
 }

@@ -459,8 +459,9 @@ type ColumnarDataset struct {
 	Binned      BinnedDataset
 }
 
-// ToColumnar converts legacy AoS feature vectors ([]FeatureVector) into flattened SoA ColumnarDataset.
-func ToColumnar(X []FeatureVector, Y []float64, W []float64) ColumnarDataset {
+// toColumnarUnbinned converts AoS feature vectors ([]FeatureVector) into flattened SoA ColumnarDataset
+// without running histogram quantization. Used for validation sets and ExtraTrees which never read bins.
+func toColumnarUnbinned(X []FeatureVector, Y []float64, W []float64) ColumnarDataset {
 	if len(X) == 0 {
 		return ColumnarDataset{NumSamples: 0, NumFeatures: 0, Targets: Y, Weights: W}
 	}
@@ -475,12 +476,20 @@ func ToColumnar(X []FeatureVector, Y []float64, W []float64) ColumnarDataset {
 			}
 		}
 	}
-	cd := ColumnarDataset{
+	return ColumnarDataset{
 		NumSamples:  nSamples,
 		NumFeatures: nFeatures,
 		Features:    features,
 		Targets:     Y,
 		Weights:     W,
+	}
+}
+
+// ToColumnar converts legacy AoS feature vectors ([]FeatureVector) into flattened SoA ColumnarDataset.
+func ToColumnar(X []FeatureVector, Y []float64, W []float64) ColumnarDataset {
+	cd := toColumnarUnbinned(X, Y, W)
+	if cd.NumSamples == 0 {
+		return cd
 	}
 	cd.Binned = QuantizeDataset(cd, 256)
 	return cd

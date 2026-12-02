@@ -2157,3 +2157,156 @@ func TestLeafwiseHistogram_DoesNotAllocate(t *testing.T) {
 		t.Fatalf("validateColumnarDatasetErr(unbinned, validateBinned=true) = nil, want error")
 	}
 }
+
+func TestP2_3_UnbinnedValidationAndFailFastChecks(t *testing.T) {
+	rng := rand.New(rand.NewSource(77))
+	makeXY := func(n, f int) ([]FeatureVector, []float64) {
+		X := make([]FeatureVector, n)
+		Y := make([]float64, n)
+		for i := 0; i < n; i++ {
+			vals := make([]float64, f)
+			for j := 0; j < f; j++ {
+				vals[j] = rng.NormFloat64()
+			}
+			X[i] = FeatureVector{Values: vals}
+			Y[i] = 2.0*vals[0] - 1.5*vals[1] + 0.3*vals[2]
+		}
+		return X, Y
+	}
+
+	trainX, trainY := makeXY(120, 4)
+	valX, valY := makeXY(40, 4)
+	trainData := ToColumnar(trainX, trainY, nil)
+
+	// 1. resolveValidationColumnar must NOT quantize/bin ValidationX/Y.
+	sharedVal := resolveValidationColumnar(trainData, ColumnarDataset{}, valX, valY, nil)
+	if sharedVal.NumSamples != len(valX) || sharedVal.NumFeatures != 4 {
+		t.Fatalf("sharedVal shape = (%d, %d), want (%d, 4)", sharedVal.NumSamples, sharedVal.NumFeatures, len(valX))
+	}
+	if len(sharedVal.Binned.Bins) != 0 || len(sharedVal.Binned.BinBoundaries) != 0 {
+		t.Fatalf("expected unbinned sharedValData, got bins=%d boundaries=%d", len(sharedVal.Binned.Bins), len(sharedVal.Binned.BinBoundaries))
+	}
+
+	// 2. resolveEnsembleSubConfigs propagates sharedValData only (never raw ValidationX/Y/W).
+	baseCfg := DefaultEnsembleConfig()
+	baseCfg.CatBoost.Iterations = 15
+	baseCfg.CatBoost.Depth = 4
+	baseCfg.LightGBM.Estimators = 15
+	baseCfg.LightGBM.MaxLeaves = 10
+	baseCfg.ExtraTrees.Estimators = 0
+	baseCfg.EarlyStoppingPatience = 3
+	baseCfg.ValidationX = valX
+	baseCfg.ValidationY = valY
+
+	cbSub, lgbSub, _, _ := resolveEnsembleSubConfigs(baseCfg, sharedVal)
+	if cbSub.ValidationData.NumSamples != len(valX) || len(cbSub.ValidationData.Binned.Bins) != 0 || len(cbSub.ValidationX) != 0 {
+		t.Fatalf("unexpected cbSub validation propagation: samples=%d bins=%d rawX=%d",
+			cbSub.ValidationData.NumSamples, len(cbSub.ValidationData.Binned.Bins), len(cbSub.ValidationX))
+	}
+	if lgbSub.ValidationData.NumSamples != len(valX) || len(lgbSub.ValidationData.Binned.Bins) != 0 || len(lgbSub.ValidationX) != 0 {
+		t.Fatalf("unexpected lgbSub validation propagation: samples=%d bins=%d rawX=%d",
+			lgbSub.ValidationData.NumSamples, len(lgbSub.ValidationData.Binned.Bins), len(lgbSub.ValidationX))
+	}
+
+	// 3. Exact parity between ValidationX/Y and pre-converted ValidationData under early stopping.
+	mFromRaw := TrainEnsembleColumnar(trainData, baseCfg)
+	cfgFromCol := baseCfg
+	cfgFromCol.ValidationX = nil
+	cfgFromCol.ValidationY = nil
+	cfgFromCol.ValidationData = ToColumnar(valX, valY, nil)
+	mFromCol := TrainEnsembleColumnar(trainData, cfgFromCol)
+	if mFromRaw.BaseValue != mFromCol.BaseValue || !reflect.DeepEqual(mFromRaw.Trees, mFromCol.Trees) {
+		t.Fatalf("unbinned ValidationX/Y early-stopped model diverged from binned ValidationData")
+	}
+
+	// 4. Fail-fast panics on malformed validation lengths, feature counts, and truncated Features.
+	mustPanic := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if r := recover(); r == nil {
+				t.Errorf("%s: expected panic, got none", name)
+			}
+		}()
+		fn()
+	}
+
+	badValXLen := baseCfg
+	badValXLen.ValidationY = valY[:len(valY)-1]
+	mustPanic("top-level len(ValidationX)!=len(ValidationY)", func() {
+		TrainEnsembleColumnar(trainData, badValXLen)
+	})
+
+	badValWLen := baseCfg
+	badValWLen.ValidationW = make([]float64, len(valY)-1)
+	mustPanic("top-level len(ValidationW)!=len(ValidationY)", func() {
+		TrainEnsembleColumnar(trainData, badValWLen)
+	})
+
+	wrongFeatX, wrongFeatY := makeXY(10, 3)
+	badValXFeats := baseCfg
+	badValXFeats.ValidationX = wrongFeatX
+	badValXFeats.ValidationY = wrongFeatY
+	mustPanic("top-level ValidationX feature count mismatch", func() {
+		TrainEnsembleColumnar(trainData, badValXFeats)
+	})
+
+	raggedValX := append([]FeatureVector(nil), valX...)
+	raggedValX[1] = FeatureVector{Values: []float64{1.0, 2.0}}
+	badRagged := baseCfg
+	badRagged.ValidationX = raggedValX
+	mustPanic("top-level ragged ValidationX", func() {
+		TrainEnsembleColumnar(trainData, badRagged)
+	})
+
+	badColFeats := baseCfg
+	badColFeats.ValidationX = nil
+	badColFeats.ValidationY = nil
+	badColFeats.ValidationData = toColumnarUnbinned(wrongFeatX, wrongFeatY, nil)
+	mustPanic("top-level ValidationData NumFeatures mismatch", func() {
+		TrainEnsembleColumnar(trainData, badColFeats)
+	})
+
+	truncVal := toColumnarUnbinned(valX, valY, nil)
+	truncVal.Features = truncVal.Features[:len(truncVal.Features)-1]
+	badTrunc := baseCfg
+	badTrunc.ValidationX = nil
+	badTrunc.ValidationY = nil
+	badTrunc.ValidationData = truncVal
+	mustPanic("top-level truncated ValidationData.Features", func() {
+		TrainEnsembleColumnar(trainData, badTrunc)
+	})
+
+	nestedBadCB := DefaultEnsembleConfig()
+	nestedBadCB.CatBoost.Iterations = 5
+	nestedBadCB.LightGBM.Estimators = 0
+	nestedBadCB.ExtraTrees.Estimators = 0
+	nestedBadCB.CatBoost.ValidationData = truncVal
+	mustPanic("nested CatBoost truncated ValidationData.Features", func() {
+		TrainEnsembleColumnar(trainData, nestedBadCB)
+	})
+
+	nestedBadLGB := DefaultEnsembleConfig()
+	nestedBadLGB.CatBoost.Iterations = 0
+	nestedBadLGB.LightGBM.Estimators = 5
+	nestedBadLGB.ExtraTrees.Estimators = 0
+	nestedBadLGB.LightGBM.ValidationX = wrongFeatX
+	nestedBadLGB.LightGBM.ValidationY = wrongFeatY
+	mustPanic("nested LightGBM ValidationX feature mismatch", func() {
+		TrainEnsembleColumnar(trainData, nestedBadLGB)
+	})
+
+	mustPanic("direct TrainSymmetricGBDTColumnar truncated ValidationData", func() {
+		p := DefaultEnsembleConfig().CatBoost
+		p.Iterations = 5
+		p.ValidationData = truncVal
+		TrainSymmetricGBDTColumnar(trainData, p)
+	})
+
+	mustPanic("direct TrainLeafwiseGBDTColumnar ValidationX length mismatch", func() {
+		p := DefaultEnsembleConfig().LightGBM
+		p.Estimators = 5
+		p.ValidationX = valX
+		p.ValidationY = valY[:1]
+		TrainLeafwiseGBDTColumnar(trainData, p)
+	})
+}
