@@ -324,36 +324,6 @@ func TestComputeWeightedError(t *testing.T) {
 	}
 }
 
-func TestGetSplitCandidates(t *testing.T) {
-	X := []FeatureVector{
-		{Values: []float64{10.0}},
-		{Values: []float64{20.0}},
-		{Values: []float64{30.0}},
-	}
-
-	splits := getSplitCandidates(X, []int{0, 1, 2}, 0, nil)
-	if len(splits) != 50 {
-		t.Fatalf("Expected 50 split candidates, got %d", len(splits))
-	}
-	if splits[0] <= 10.0 || splits[49] >= 30.0 {
-		t.Errorf("Split candidates out of range: min %f, max %f", splits[0], splits[49])
-	}
-
-	// Identical feature values -> no splits
-	XSame := []FeatureVector{
-		{Values: []float64{5.0}},
-		{Values: []float64{5.0}},
-	}
-	if sameSplits := getSplitCandidates(XSame, []int{0, 1}, 0, nil); sameSplits != nil {
-		t.Errorf("Expected nil split candidates for identical feature values")
-	}
-
-	// Empty indices
-	if emptySplits := getSplitCandidates(X, nil, 0, nil); emptySplits != nil {
-		t.Errorf("Expected nil split candidates for empty indices")
-	}
-}
-
 func TestModelPredictOptions(t *testing.T) {
 	// LearningRate == 0.0 defaults to 1.0
 	modelZeroLR := &Model{

@@ -175,16 +175,10 @@ type nodeRange struct {
 	end   int
 }
 
-// TrainWorkspace holds reusable slice buffers to eliminate heap allocations during tree construction.
-type TrainWorkspace struct {
-	SampleIdxs      []int
-	PermBuf         []int
-	SplitBuf        []float64
-	Ranges          []nodeRange
-	Hist            FeatureHistogram
-	QuantileScratch []int
-	TreeFeatureIdxs []int
-	NodeFeatureIdxs []int
+// splitScratch holds fixed-size (~8.25 KB), O(1) buffers for feature split evaluation.
+// It contains no O(N) slices so parallel workers never allocate or zero per-sample buffers.
+type splitScratch struct {
+	Hist FeatureHistogram
 
 	// LevelScore and LevelHasSplit accumulate, per candidate bin boundary, the level-wide
 	// regularized negative gain (summed across all active nodes of a symmetric tree level) and
@@ -192,6 +186,35 @@ type TrainWorkspace struct {
 	// so symmetric level evaluation never allocates.
 	LevelScore    [256]float64
 	LevelHasSplit [256]bool
+}
+
+var splitScratchPool = sync.Pool{
+	New: func() any {
+		return &splitScratch{}
+	},
+}
+
+func acquireSplitScratch() *splitScratch {
+	return splitScratchPool.Get().(*splitScratch)
+}
+
+func releaseSplitScratch(s *splitScratch) {
+	if s != nil {
+		splitScratchPool.Put(s)
+	}
+}
+
+// TrainWorkspace holds reusable slice buffers to eliminate heap allocations during tree construction.
+type TrainWorkspace struct {
+	SampleIdxs []int
+	PermBuf    []int
+	// Deprecated: unused; retained for exported struct compatibility.
+	SplitBuf []float64
+	Ranges   []nodeRange
+	splitScratch
+	QuantileScratch []int
+	TreeFeatureIdxs []int
+	NodeFeatureIdxs []int
 }
 
 // minSamplesForIntraTreeParallel is the minimum dataset size for which per-split feature
@@ -205,7 +228,6 @@ var trainWorkspacePool = sync.Pool{
 		return &TrainWorkspace{
 			SampleIdxs:      make([]int, 0, 4096),
 			PermBuf:         make([]int, 0, 256),
-			SplitBuf:        make([]float64, 50),
 			Ranges:          make([]nodeRange, 0, 256),
 			QuantileScratch: make([]int, 0, 4096),
 			TreeFeatureIdxs: make([]int, 0, 256),
@@ -232,11 +254,6 @@ func acquireWorkspace(nSamples, nFeatures int) *TrainWorkspace {
 	for i := 0; i < nFeatures; i++ {
 		ws.PermBuf[i] = i
 	}
-	if cap(ws.SplitBuf) < 50 {
-		ws.SplitBuf = make([]float64, 50)
-	} else {
-		ws.SplitBuf = ws.SplitBuf[:50]
-	}
 	if cap(ws.QuantileScratch) < nSamples {
 		ws.QuantileScratch = make([]int, 0, nSamples)
 	} else {
@@ -260,6 +277,100 @@ func releaseWorkspace(ws *TrainWorkspace) {
 		return
 	}
 	trainWorkspacePool.Put(ws)
+}
+
+// evaluateFeaturesParallel sweeps evalFeatures sequentially when below the parallel threshold,
+// delegating to evaluateFeaturesParallelFanout only when intra-tree parallelism is worthwhile.
+// Keeping the goroutine fan-out inside a //go:noinline helper prevents Go's flow-insensitive
+// escape analysis from heap-allocating sequential-path arguments or closures.
+func evaluateFeaturesParallel[C any, R any](
+	nSamples int,
+	evalFeatures []int,
+	seqScratch *splitScratch,
+	ctx C,
+	initVal R,
+	eval func(ctx C, feature int, scratch *splitScratch) R,
+	isBetter func(cand, cur R) bool,
+) R {
+	numFeatures := len(evalFeatures)
+	concurrency := runtime.GOMAXPROCS(0)
+	if nSamples < minSamplesForIntraTreeParallel || numFeatures < 8 || concurrency <= 1 {
+		best := initVal
+		for _, f := range evalFeatures {
+			cand := eval(ctx, f, seqScratch)
+			if isBetter(cand, best) {
+				best = cand
+			}
+		}
+		return best
+	}
+	return evaluateFeaturesParallelFanout(evalFeatures, seqScratch, ctx, initVal, eval, isBetter, concurrency)
+}
+
+//go:noinline
+func evaluateFeaturesParallelFanout[C any, R any](
+	evalFeatures []int,
+	seqScratch *splitScratch,
+	ctx C,
+	initVal R,
+	eval func(ctx C, feature int, scratch *splitScratch) R,
+	isBetter func(cand, cur R) bool,
+	concurrency int,
+) R {
+	numFeatures := len(evalFeatures)
+	numWorkers := concurrency
+	if numWorkers > numFeatures {
+		numWorkers = numFeatures
+	}
+	chunkSize := (numFeatures + numWorkers - 1) / numWorkers
+	activeWorkers := (numFeatures + chunkSize - 1) / chunkSize
+	results := make([]R, activeWorkers)
+
+	var wg sync.WaitGroup
+	// Define worker closure once outside the loop to avoid per-worker closure allocations.
+	workerFn := func(workerID, startIdx, endIdx int) {
+		defer wg.Done()
+		scratch := acquireSplitScratch()
+		defer releaseSplitScratch(scratch)
+
+		workerBest := initVal
+		for idx := startIdx; idx < endIdx; idx++ {
+			cand := eval(ctx, evalFeatures[idx], scratch)
+			if isBetter(cand, workerBest) {
+				workerBest = cand
+			}
+		}
+		results[workerID] = workerBest
+	}
+
+	// Run chunk 0 on caller using seqScratch; spawn activeWorkers-1 workers for chunks 1..activeWorkers-1.
+	for w := 1; w < activeWorkers; w++ {
+		fStart := w * chunkSize
+		fEnd := fStart + chunkSize
+		if fEnd > numFeatures {
+			fEnd = numFeatures
+		}
+		wg.Add(1)
+		go workerFn(w, fStart, fEnd)
+	}
+
+	best0 := initVal
+	for idx := 0; idx < chunkSize; idx++ {
+		cand := eval(ctx, evalFeatures[idx], seqScratch)
+		if isBetter(cand, best0) {
+			best0 = cand
+		}
+	}
+	results[0] = best0
+	wg.Wait()
+
+	best := results[0]
+	for w := 1; w < activeWorkers; w++ {
+		if isBetter(results[w], best) {
+			best = results[w]
+		}
+	}
+	return best
 }
 
 // validateColsampleErr ensures colsample ratios are strictly valid numbers in [0.0, 1.0].
@@ -404,46 +515,6 @@ func partitionSamplesInPlace(sampleIdxs []int, start, end int, featureValues []f
 	return i
 }
 
-func getSplitCandidatesColumnar(data ColumnarDataset, indices []int, f int, ws *TrainWorkspace) []float64 {
-	if len(indices) == 0 || data.NumSamples == 0 {
-		return nil
-	}
-	fOffset := f * data.NumSamples
-	minVal := data.Features[fOffset+indices[0]]
-	maxVal := minVal
-	for _, idx := range indices {
-		v := data.Features[fOffset+idx]
-		if v < minVal {
-			minVal = v
-		}
-		if v > maxVal {
-			maxVal = v
-		}
-	}
-	if minVal == maxVal {
-		return nil
-	}
-	if ws == nil || cap(ws.SplitBuf) < 50 {
-		splits := make([]float64, 50)
-		step := (maxVal - minVal) / 51.0
-		for i := 0; i < 50; i++ {
-			splits[i] = minVal + step*float64(i+1)
-		}
-		return splits
-	}
-	splits := ws.SplitBuf[:50]
-	step := (maxVal - minVal) / 51.0
-	for i := 0; i < 50; i++ {
-		splits[i] = minVal + step*float64(i+1)
-	}
-	return splits
-}
-
-func getSplitCandidates(X []FeatureVector, indices []int, f int, ws *TrainWorkspace) []float64 {
-	data := ToColumnar(X, nil, nil)
-	return getSplitCandidatesColumnar(data, indices, f, ws)
-}
-
 func computeWeightedError(Y []float64, W []float64, indices []int) (float64, float64, float64) {
 	if len(indices) == 0 {
 		return 0.0, 0.0, 0.0
@@ -467,6 +538,23 @@ type splitCandidateResult struct {
 	score   float64
 }
 
+type symmetricSplitCtx struct {
+	data       ColumnarDataset
+	levelStart int
+	levelEnd   int
+	ranges     []nodeRange
+	sampleIdxs []int
+	lambda     float64
+}
+
+func evalSymmetricFeature(ctx symmetricSplitCtx, f int, scratch *splitScratch) splitCandidateResult {
+	return evaluateSymmetricFeatureSplitsBinned(ctx.data, f, ctx.levelStart, ctx.levelEnd, ctx.ranges, ctx.sampleIdxs, ctx.lambda, scratch)
+}
+
+func isBetterSymmetricSplit(cand, cur splitCandidateResult) bool {
+	return cand.feature != -1 && cand.score < cur.score
+}
+
 // evaluateSymmetricFeatureSplitsBinned finds the level-optimal oblivious split threshold for feature f
 // over all active nodes [levelStart, levelEnd) using quantized histograms.
 //
@@ -475,7 +563,7 @@ type splitCandidateResult struct {
 //
 //	-(leftWY^2/(leftW+lambda) + rightWY^2/(rightW+lambda))
 //
-// into ws.LevelScore[b]. The boundary b minimizing the level-wide sum is selected. This is mathematically
+// into scratch.LevelScore[b]. The boundary b minimizing the level-wide sum is selected. This is mathematically
 // identical to holding a histogram per node and sweeping all nodes together, but reuses a single histogram,
 // so memory stays O(bins) instead of O(2^depth * bins) and the hot path never allocates or scans raw floats.
 func evaluateSymmetricFeatureSplitsBinned(
@@ -485,13 +573,16 @@ func evaluateSymmetricFeatureSplitsBinned(
 	ranges []nodeRange,
 	sampleIdxs []int,
 	lambda float64,
-	ws *TrainWorkspace,
+	scratch *splitScratch,
 ) splitCandidateResult {
 	res := splitCandidateResult{feature: -1, val: 0.0, score: math.MaxFloat64}
+	if len(data.Binned.Bins) == 0 || f < 0 || f >= len(data.Binned.BinBoundaries) {
+		return res
+	}
 	boundaries := data.Binned.BinBoundaries[f]
 	numBins := len(boundaries)
-	if numBins > len(ws.Hist.SumW) {
-		numBins = len(ws.Hist.SumW)
+	if numBins > len(scratch.Hist.SumW) {
+		numBins = len(scratch.Hist.SumW)
 	}
 	if numBins <= 1 {
 		return res
@@ -499,8 +590,8 @@ func evaluateSymmetricFeatureSplitsBinned(
 	fOffset := f * data.NumSamples
 
 	for b := 0; b < numBins-1; b++ {
-		ws.LevelScore[b] = 0.0
-		ws.LevelHasSplit[b] = false
+		scratch.LevelScore[b] = 0.0
+		scratch.LevelHasSplit[b] = false
 	}
 
 	for nIdx := levelStart; nIdx < levelEnd; nIdx++ {
@@ -508,25 +599,25 @@ func evaluateSymmetricFeatureSplitsBinned(
 		if r.end-r.start == 0 {
 			continue
 		}
-		BuildHistogramSlice(data.Binned.Bins, fOffset, data.Weights, data.Targets, sampleIdxs, r.start, r.end, &ws.Hist)
+		BuildHistogramSlice(data.Binned.Bins, fOffset, data.Weights, data.Targets, sampleIdxs, r.start, r.end, &scratch.Hist)
 
 		var totalW, totalWY float64
 		var totalCount int
 		for b := 0; b < numBins; b++ {
-			totalW += ws.Hist.SumW[b]
-			totalWY += ws.Hist.SumWY[b]
-			totalCount += ws.Hist.Count[b]
+			totalW += scratch.Hist.SumW[b]
+			totalWY += scratch.Hist.SumWY[b]
+			totalCount += scratch.Hist.Count[b]
 		}
 
 		var leftW, leftWY float64
 		var leftCount int
 		for b := 0; b < numBins-1; b++ {
-			leftW += ws.Hist.SumW[b]
-			leftWY += ws.Hist.SumWY[b]
-			leftCount += ws.Hist.Count[b]
+			leftW += scratch.Hist.SumW[b]
+			leftWY += scratch.Hist.SumWY[b]
+			leftCount += scratch.Hist.Count[b]
 
 			if leftCount > 0 && totalCount-leftCount > 0 {
-				ws.LevelHasSplit[b] = true
+				scratch.LevelHasSplit[b] = true
 			}
 
 			rightW := totalW - leftW
@@ -542,13 +633,13 @@ func evaluateSymmetricFeatureSplitsBinned(
 			if denom := rightW + lambda; denom > 1e-9 {
 				gain += rightWY * rightWY / denom
 			}
-			ws.LevelScore[b] -= gain
+			scratch.LevelScore[b] -= gain
 		}
 	}
 
 	for b := 0; b < numBins-1; b++ {
-		score := ws.LevelScore[b]
-		if !ws.LevelHasSplit[b] || math.IsNaN(score) || math.IsInf(score, 0) || score >= res.score {
+		score := scratch.LevelScore[b]
+		if !scratch.LevelHasSplit[b] || math.IsNaN(score) || math.IsInf(score, 0) || score >= res.score {
 			continue
 		}
 		val := histogramMidpoint(boundaries[b], boundaries[b+1])
@@ -558,79 +649,6 @@ func evaluateSymmetricFeatureSplitsBinned(
 		res.score = score
 		res.feature = f
 		res.val = val
-	}
-	return res
-}
-
-func evaluateSymmetricFeatureSplits(
-	data ColumnarDataset,
-	f int,
-	levelStart, levelEnd int,
-	ranges []nodeRange,
-	sampleIdxs []int,
-	lambda float64,
-	ws *TrainWorkspace,
-) splitCandidateResult {
-	if len(data.Binned.Bins) > 0 {
-		return evaluateSymmetricFeatureSplitsBinned(data, f, levelStart, levelEnd, ranges, sampleIdxs, lambda, ws)
-	}
-
-	res := splitCandidateResult{feature: -1, val: 0.0, score: math.MaxFloat64}
-	fOffset := f * data.NumSamples
-
-	candidates := getSplitCandidatesColumnar(data, sampleIdxs[:data.NumSamples], f, ws)
-	if len(candidates) == 0 {
-		return res
-	}
-
-	for _, val := range candidates {
-		var totalScore float64
-		for nIdx := levelStart; nIdx < levelEnd; nIdx++ {
-			r := ranges[nIdx]
-			if r.end-r.start == 0 {
-				continue
-			}
-			var sumWLeft, sumWYLeft, sumWY2Left float64
-			var sumWRight, sumWYRight, sumWY2Right float64
-			for i := r.start; i < r.end; i++ {
-				idx := sampleIdxs[i]
-				w := data.Weights[idx]
-				y := data.Targets[idx]
-				if data.Features[fOffset+idx] < val {
-					sumWLeft += w
-					sumWYLeft += w * y
-					sumWY2Left += w * y * y
-				} else {
-					sumWRight += w
-					sumWYRight += w * y
-					sumWY2Right += w * y * y
-				}
-			}
-			var errLeft, errRight float64
-			if sumWLeft > 1e-9 {
-				errLeft = sumWY2Left - (sumWYLeft*sumWYLeft)/sumWLeft
-				if errLeft < 0 || math.IsNaN(errLeft) || math.IsInf(errLeft, 0) {
-					errLeft = 0
-				}
-			}
-			if sumWRight > 1e-9 {
-				errRight = sumWY2Right - (sumWYRight*sumWYRight)/sumWRight
-				if errRight < 0 || math.IsNaN(errRight) || math.IsInf(errRight, 0) {
-					errRight = 0
-				}
-			}
-			totalScore += errLeft + errRight
-		}
-
-		if math.IsNaN(totalScore) || math.IsInf(totalScore, 0) {
-			continue
-		}
-
-		if totalScore < res.score {
-			res.score = totalScore
-			res.feature = f
-			res.val = val
-		}
 	}
 	return res
 }
@@ -693,70 +711,24 @@ func trainSymmetricTreeColumnarWithColsample(ws *TrainWorkspace, data ColumnarDa
 			evalFeatures = sampleFeatures(activeFeatures, colsampleByNode, ws.NodeFeatureIdxs, ws.PermBuf, rng)
 		}
 
-		bestFeature := -1
-		bestVal := 0.0
-		bestScore := math.MaxFloat64
-
-		numFeatures := len(evalFeatures)
-		concurrency := runtime.GOMAXPROCS(0)
-		if data.NumSamples >= minSamplesForIntraTreeParallel && numFeatures >= 8 && concurrency > 1 {
-			// Intra-tree parallel split search across features
-			numWorkers := concurrency
-			if numWorkers > numFeatures {
-				numWorkers = numFeatures
-			}
-			chunkSize := (numFeatures + numWorkers - 1) / numWorkers
-			results := make([]splitCandidateResult, numWorkers)
-			var wg sync.WaitGroup
-
-			for w := 0; w < numWorkers; w++ {
-				fStart := w * chunkSize
-				fEnd := fStart + chunkSize
-				if fStart >= numFeatures {
-					results[w] = splitCandidateResult{feature: -1, score: math.MaxFloat64}
-					continue
-				}
-				if fEnd > numFeatures {
-					fEnd = numFeatures
-				}
-
-				wg.Add(1)
-				go func(workerID, startIdx, endIdx int) {
-					defer wg.Done()
-					tws := acquireWorkspace(data.NumSamples, data.NumFeatures)
-					defer releaseWorkspace(tws)
-
-					workerBest := splitCandidateResult{feature: -1, score: math.MaxFloat64}
-					for idx := startIdx; idx < endIdx; idx++ {
-						feat := evalFeatures[idx]
-						candRes := evaluateSymmetricFeatureSplits(data, feat, levelStart, levelEnd, ws.Ranges, ws.SampleIdxs, lambda, tws)
-						if candRes.feature != -1 && candRes.score < workerBest.score {
-							workerBest = candRes
-						}
-					}
-					results[workerID] = workerBest
-				}(w, fStart, fEnd)
-			}
-			wg.Wait()
-
-			for _, res := range results {
-				if res.feature != -1 && res.score < bestScore {
-					bestScore = res.score
-					bestFeature = res.feature
-					bestVal = res.val
-				}
-			}
-		} else {
-			// Sequential evaluation on caller's workspace
-			for _, f := range evalFeatures {
-				candRes := evaluateSymmetricFeatureSplits(data, f, levelStart, levelEnd, ws.Ranges, ws.SampleIdxs, lambda, ws)
-				if candRes.feature != -1 && candRes.score < bestScore {
-					bestScore = candRes.score
-					bestFeature = candRes.feature
-					bestVal = candRes.val
-				}
-			}
-		}
+		best := evaluateFeaturesParallel(
+			data.NumSamples,
+			evalFeatures,
+			&ws.splitScratch,
+			symmetricSplitCtx{
+				data:       data,
+				levelStart: levelStart,
+				levelEnd:   levelEnd,
+				ranges:     ws.Ranges,
+				sampleIdxs: ws.SampleIdxs,
+				lambda:     lambda,
+			},
+			splitCandidateResult{feature: -1, val: 0.0, score: math.MaxFloat64},
+			evalSymmetricFeature,
+			isBetterSymmetricSplit,
+		)
+		bestFeature := best.feature
+		bestVal := best.val
 
 		if bestFeature == -1 {
 			actualDepth = d
@@ -905,6 +877,72 @@ func computeValidationLoss(valData ColumnarDataset, preds []float64, isPinball b
 	return sse / totalW
 }
 
+// hasPopulatedBinned reports whether any field of b is populated.
+func hasPopulatedBinned(b BinnedDataset) bool {
+	return b.NumSamples != 0 || b.NumFeatures != 0 || b.MaxBins != 0 ||
+		len(b.Bins) > 0 || len(b.BinBoundaries) > 0 || len(b.BinCounts) > 0
+}
+
+// validateColumnarDatasetErr checks structural dimensions, slice lengths, integer overflow,
+// and (when validateBinned is true or any Binned field is populated) pre-binned matrix shape.
+func validateColumnarDatasetErr(data ColumnarDataset, validateBinned bool) error {
+	if data.NumSamples < 0 {
+		return fmt.Errorf("treeboost: invalid NumSamples %d; must be >= 0", data.NumSamples)
+	}
+	if data.NumFeatures < 0 {
+		return fmt.Errorf("treeboost: invalid NumFeatures %d; must be >= 0", data.NumFeatures)
+	}
+	n := data.NumSamples
+	f := data.NumFeatures
+	if n > 0 && f > 0 && f > math.MaxInt/n {
+		return fmt.Errorf("treeboost: feature matrix dimensions overflow int: NumSamples=%d, NumFeatures=%d", n, f)
+	}
+	if len(data.Targets) != n {
+		return fmt.Errorf("treeboost: length mismatch: len(Targets)=%d != NumSamples=%d", len(data.Targets), n)
+	}
+	if len(data.Weights) > 0 && len(data.Weights) != n {
+		return fmt.Errorf("treeboost: length mismatch: len(Weights)=%d != NumSamples=%d", len(data.Weights), n)
+	}
+	expectedElems := n * f
+	if len(data.Features) != expectedElems {
+		return fmt.Errorf("treeboost: length mismatch: len(Features)=%d != NumSamples*NumFeatures=%d", len(data.Features), expectedElems)
+	}
+	if n > 0 && f > 0 && (hasPopulatedBinned(data.Binned) || validateBinned) {
+		b := data.Binned
+		if b.NumSamples != n || b.NumFeatures != f || len(b.Bins) != expectedElems || len(b.BinBoundaries) != f {
+			return fmt.Errorf("treeboost: pre-binned dataset shape (%d samples x %d features, bins=%d, boundaries=%d) does not match columnar dataset (%d x %d)",
+				b.NumSamples, b.NumFeatures, len(b.Bins), len(b.BinBoundaries), n, f)
+		}
+		if len(b.BinCounts) > 0 && len(b.BinCounts) != f {
+			return fmt.Errorf("treeboost: pre-binned BinCounts length %d != NumFeatures %d", len(b.BinCounts), f)
+		}
+	}
+	return nil
+}
+
+// prepareColumnarDataset validates data, fills unit weights if empty, and quantizes unbinned
+// datasets when needBinned is true. Passed by value so the caller's struct is never mutated.
+func prepareColumnarDataset(data ColumnarDataset, needBinned bool) ColumnarDataset {
+	if err := validateColumnarDatasetErr(data, false); err != nil {
+		panic(err.Error())
+	}
+	n := data.NumSamples
+	if n == 0 {
+		return data
+	}
+	if len(data.Weights) == 0 {
+		weights := make([]float64, n)
+		for i := range weights {
+			weights[i] = 1.0
+		}
+		data.Weights = weights
+	}
+	if needBinned && data.NumFeatures > 0 && !hasPopulatedBinned(data.Binned) {
+		data.Binned = QuantizeDataset(data, 256)
+	}
+	return data
+}
+
 // TrainSymmetricGBDTColumnar fits a CatBoost-style GBDT on ColumnarDataset without per-iteration conversions.
 func TrainSymmetricGBDTColumnar(data ColumnarDataset, params CatBoostParams) ([]Tree, float64) {
 	validateQuantileParams(params.LossFunction, params.Quantile)
@@ -913,22 +951,10 @@ func TrainSymmetricGBDTColumnar(data ColumnarDataset, params CatBoostParams) ([]
 	colsampleByTree := resolveColsample("colsample_bytree", params.ColsampleByTree)
 	colsampleByNode := resolveColsample("colsample_bynode", params.ColsampleByNode)
 
+	data = prepareColumnarDataset(data, true)
 	n := data.NumSamples
 	if n == 0 {
 		return nil, 0.0
-	}
-	if len(data.Targets) != n {
-		panic(fmt.Sprintf("treeboost: length mismatch: len(Targets)=%d != NumSamples=%d", len(data.Targets), n))
-	}
-	if len(data.Weights) > 0 && len(data.Weights) != n {
-		panic(fmt.Sprintf("treeboost: length mismatch: len(Weights)=%d != NumSamples=%d", len(data.Weights), n))
-	}
-	if len(data.Weights) == 0 {
-		weights := make([]float64, n)
-		for i := range weights {
-			weights[i] = 1.0
-		}
-		data.Weights = weights
 	}
 	maxLeaf := resolveMaxLeafValue(params.MaxLeafValue)
 	baseValue := 0.0
@@ -1077,6 +1103,24 @@ type leafwiseSplitCandidateResult struct {
 	feature   int
 }
 
+type leafwiseSplitCtx struct {
+	data            ColumnarDataset
+	activeLeaves    []int
+	buildNodes      []lgbBuildNode
+	sampleIdxs      []int
+	maxDepth        int
+	minChildSamples int
+	lambda          float64
+}
+
+func evalLeafwiseFeature(ctx leafwiseSplitCtx, f int, scratch *splitScratch) leafwiseSplitCandidateResult {
+	return evaluateLeafwiseFeatureSplits(ctx.data, f, ctx.activeLeaves, ctx.buildNodes, ctx.sampleIdxs, ctx.maxDepth, ctx.minChildSamples, ctx.lambda, scratch)
+}
+
+func isBetterLeafwiseSplit(cand, cur leafwiseSplitCandidateResult) bool {
+	return cand.activeIdx != -1 && cand.gain > cur.gain
+}
+
 func evaluateLeafwiseFeatureSplits(
 	data ColumnarDataset,
 	f int,
@@ -1086,9 +1130,12 @@ func evaluateLeafwiseFeatureSplits(
 	maxDepth int,
 	minChildSamples int,
 	lambda float64,
-	ws *TrainWorkspace,
+	scratch *splitScratch,
 ) leafwiseSplitCandidateResult {
 	res := leafwiseSplitCandidateResult{gain: -1.0, activeIdx: -1, feature: -1}
+	if len(data.Binned.Bins) == 0 || f < 0 || f >= len(data.Binned.BinBoundaries) {
+		return res
+	}
 	fOffset := f * data.NumSamples
 
 	for i, nodeIdx := range activeLeaves {
@@ -1098,78 +1145,27 @@ func evaluateLeafwiseFeatureSplits(
 			continue
 		}
 
-		if len(data.Binned.Bins) > 0 {
-			BuildHistogramSlice(data.Binned.Bins, fOffset, data.Weights, data.Targets, sampleIdxs, leaf.start, leaf.end, &ws.Hist)
-			val, _, leftW, leftWY, rightW, rightWY, ok := FindBestHistogramSplitWithCountsReg(
-				&ws.Hist, data.Binned.BinBoundaries[f], leaf.sumW, leaf.sumWY, nSamples, minChildSamples, lambda)
-			if !ok {
-				continue
-			}
+		BuildHistogramSlice(data.Binned.Bins, fOffset, data.Weights, data.Targets, sampleIdxs, leaf.start, leaf.end, &scratch.Hist)
+		val, _, leftW, leftWY, rightW, rightWY, ok := FindBestHistogramSplitWithCountsReg(
+			&scratch.Hist, data.Binned.BinBoundaries[f], leaf.sumW, leaf.sumWY, nSamples, minChildSamples, lambda)
+		if !ok {
+			continue
+		}
 
-			parentGain := 0.0
-			if leaf.sumW+lambda > 1e-9 {
-				parentGain = (leaf.sumWY * leaf.sumWY) / (leaf.sumW + lambda)
-			}
-			gain := (leftWY*leftWY/(leftW+lambda) + rightWY*rightWY/(rightW+lambda)) - parentGain
-			if math.IsNaN(gain) || math.IsInf(gain, 0) {
-				continue
-			}
+		parentGain := 0.0
+		if leaf.sumW+lambda > 1e-9 {
+			parentGain = (leaf.sumWY * leaf.sumWY) / (leaf.sumW + lambda)
+		}
+		gain := (leftWY*leftWY/(leftW+lambda) + rightWY*rightWY/(rightW+lambda)) - parentGain
+		if math.IsNaN(gain) || math.IsInf(gain, 0) {
+			continue
+		}
 
-			if gain > res.gain {
-				res.gain = gain
-				res.activeIdx = i
-				res.feature = f
-				res.val = val
-			}
-		} else {
-			candidates := getSplitCandidatesColumnar(data, sampleIdxs[leaf.start:leaf.end], f, ws)
-			if len(candidates) == 0 {
-				continue
-			}
-
-			for _, val := range candidates {
-				var sumWLeft, sumWYLeft, sumWY2Left float64
-				var sumWRight, sumWYRight, sumWY2Right float64
-				var countLeft, countRight int
-				for s := leaf.start; s < leaf.end; s++ {
-					idx := sampleIdxs[s]
-					w := data.Weights[idx]
-					y := data.Targets[idx]
-					if data.Features[fOffset+idx] < val {
-						sumWLeft += w
-						sumWYLeft += w * y
-						sumWY2Left += w * y * y
-						countLeft++
-					} else {
-						sumWRight += w
-						sumWYRight += w * y
-						sumWY2Right += w * y * y
-						countRight++
-					}
-				}
-				if countLeft < minChildSamples || countRight < minChildSamples {
-					continue
-				}
-				if sumWLeft <= 1e-9 || sumWRight <= 1e-9 {
-					continue
-				}
-
-				parentGain := 0.0
-				if leaf.sumW+lambda > 1e-9 {
-					parentGain = (leaf.sumWY * leaf.sumWY) / (leaf.sumW + lambda)
-				}
-				gain := (sumWYLeft*sumWYLeft/(sumWLeft+lambda) + sumWYRight*sumWYRight/(sumWRight+lambda)) - parentGain
-				if math.IsNaN(gain) || math.IsInf(gain, 0) {
-					continue
-				}
-
-				if gain > res.gain {
-					res.gain = gain
-					res.activeIdx = i
-					res.feature = f
-					res.val = val
-				}
-			}
+		if gain > res.gain {
+			res.gain = gain
+			res.activeIdx = i
+			res.feature = f
+			res.val = val
 		}
 	}
 	return res
@@ -1250,79 +1246,27 @@ func trainLeafwiseTreeColumnarWithColsample(ws *TrainWorkspace, data ColumnarDat
 			evalFeatures = sampleFeatures(activeFeatures, colsampleByNode, ws.NodeFeatureIdxs, ws.PermBuf, rng)
 		}
 
-		bestActiveIdx := -1
-		bestGain := -1.0
-		bestF := -1
-		bestVal := 0.0
-
-		numFeatures := len(evalFeatures)
-		concurrency := runtime.GOMAXPROCS(0)
-		if data.NumSamples >= minSamplesForIntraTreeParallel && numFeatures >= 8 && concurrency > 1 {
-			// Intra-tree parallel split search across features
-			numWorkers := concurrency
-			if numWorkers > numFeatures {
-				numWorkers = numFeatures
-			}
-			chunkSize := (numFeatures + numWorkers - 1) / numWorkers
-			results := make([]leafwiseSplitCandidateResult, numWorkers)
-			var wg sync.WaitGroup
-
-			for w := 0; w < numWorkers; w++ {
-				fStart := w * chunkSize
-				fEnd := fStart + chunkSize
-				if fStart >= numFeatures {
-					results[w] = leafwiseSplitCandidateResult{gain: -1.0, activeIdx: -1, feature: -1}
-					continue
-				}
-				if fEnd > numFeatures {
-					fEnd = numFeatures
-				}
-
-				wg.Add(1)
-				go func(workerID, startIdx, endIdx int) {
-					defer wg.Done()
-					tws := acquireWorkspace(data.NumSamples, data.NumFeatures)
-					defer releaseWorkspace(tws)
-
-					workerBest := leafwiseSplitCandidateResult{gain: -1.0, activeIdx: -1, feature: -1}
-					for idx := startIdx; idx < endIdx; idx++ {
-						feat := evalFeatures[idx]
-						candRes := evaluateLeafwiseFeatureSplits(
-							data, feat, activeLeaves, buildNodes, ws.SampleIdxs,
-							maxDepth, minChildSamples, lambda, tws,
-						)
-						if candRes.gain > workerBest.gain {
-							workerBest = candRes
-						}
-					}
-					results[workerID] = workerBest
-				}(w, fStart, fEnd)
-			}
-			wg.Wait()
-
-			for _, res := range results {
-				if res.gain > bestGain {
-					bestGain = res.gain
-					bestActiveIdx = res.activeIdx
-					bestF = res.feature
-					bestVal = res.val
-				}
-			}
-		} else {
-			// Sequential evaluation on caller's workspace
-			for _, f := range evalFeatures {
-				candRes := evaluateLeafwiseFeatureSplits(
-					data, f, activeLeaves, buildNodes, ws.SampleIdxs,
-					maxDepth, minChildSamples, lambda, ws,
-				)
-				if candRes.gain > bestGain {
-					bestGain = candRes.gain
-					bestActiveIdx = candRes.activeIdx
-					bestF = candRes.feature
-					bestVal = candRes.val
-				}
-			}
-		}
+		best := evaluateFeaturesParallel(
+			data.NumSamples,
+			evalFeatures,
+			&ws.splitScratch,
+			leafwiseSplitCtx{
+				data:            data,
+				activeLeaves:    activeLeaves,
+				buildNodes:      buildNodes,
+				sampleIdxs:      ws.SampleIdxs,
+				maxDepth:        maxDepth,
+				minChildSamples: minChildSamples,
+				lambda:          lambda,
+			},
+			leafwiseSplitCandidateResult{gain: -1.0, activeIdx: -1, feature: -1},
+			evalLeafwiseFeature,
+			isBetterLeafwiseSplit,
+		)
+		bestActiveIdx := best.activeIdx
+		bestGain := best.gain
+		bestF := best.feature
+		bestVal := best.val
 
 		if bestActiveIdx == -1 || bestGain <= 1e-9 {
 			break
@@ -1458,22 +1402,10 @@ func TrainLeafwiseGBDTColumnar(data ColumnarDataset, params LightGBMParams) ([]T
 	colsampleByTree := resolveColsample("colsample_bytree", params.ColsampleByTree)
 	colsampleByNode := resolveColsample("colsample_bynode", params.ColsampleByNode)
 
+	data = prepareColumnarDataset(data, true)
 	n := data.NumSamples
 	if n == 0 {
 		return nil, 0.0
-	}
-	if len(data.Targets) != n {
-		panic(fmt.Sprintf("treeboost: length mismatch: len(Targets)=%d != NumSamples=%d", len(data.Targets), n))
-	}
-	if len(data.Weights) > 0 && len(data.Weights) != n {
-		panic(fmt.Sprintf("treeboost: length mismatch: len(Weights)=%d != NumSamples=%d", len(data.Weights), n))
-	}
-	if len(data.Weights) == 0 {
-		weights := make([]float64, n)
-		for i := range weights {
-			weights[i] = 1.0
-		}
-		data.Weights = weights
 	}
 	maxLeaf := resolveMaxLeafValue(params.MaxLeafValue)
 	baseValue := 0.0
@@ -1703,25 +1635,37 @@ func trainExtraTreeNodes(ws *TrainWorkspace, rng *rand.Rand, data ColumnarDatase
 		}
 
 		fOffset := f * data.NumSamples
-		firstIdx := sampleIdxs[start]
-		minF := data.Features[fOffset+firstIdx]
-		maxF := minF
-		for i := start + 1; i < end; i++ {
+		hasFinite := false
+		var minF, maxF float64
+		for i := start; i < end; i++ {
 			v := data.Features[fOffset+sampleIdxs[i]]
-			if v < minF {
-				minF = v
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				continue
 			}
-			if v > maxF {
-				maxF = v
+			if !hasFinite {
+				minF, maxF, hasFinite = v, v, true
+			} else {
+				if v < minF {
+					minF = v
+				}
+				if v > maxF {
+					maxF = v
+				}
 			}
 		}
 
-		if minF == maxF {
+		if !hasFinite || minF == maxF {
 			continue
 		}
 
 		featuresChecked++
-		val := minF + rng.Float64()*(maxF-minF)
+		u := rng.Float64()
+		var val float64
+		if span := maxF - minF; math.IsInf(span, 0) {
+			val = (1.0-u)*minF + u*maxF
+		} else {
+			val = minF + u*span
+		}
 		if math.IsNaN(val) || math.IsInf(val, 0) {
 			continue
 		}
@@ -1812,22 +1756,9 @@ func trainExtraTree(ws *TrainWorkspace, rng *rand.Rand, X []FeatureVector, Y []f
 func TrainExtraTreesColumnar(data ColumnarDataset, params ExtraTreesParams) []Tree {
 	var trees []Tree
 	validateQuantileParams(params.LossFunction, params.Quantile)
-	n := data.NumSamples
-	if n == 0 || params.Estimators <= 0 {
+	data = prepareColumnarDataset(data, false)
+	if data.NumSamples == 0 || params.Estimators <= 0 {
 		return trees
-	}
-	if len(data.Targets) != n {
-		panic(fmt.Sprintf("treeboost: length mismatch: len(Targets)=%d != NumSamples=%d", len(data.Targets), n))
-	}
-	if len(data.Weights) > 0 && len(data.Weights) != n {
-		panic(fmt.Sprintf("treeboost: length mismatch: len(Weights)=%d != NumSamples=%d", len(data.Weights), n))
-	}
-	if len(data.Weights) == 0 {
-		weights := make([]float64, n)
-		for i := range weights {
-			weights[i] = 1.0
-		}
-		data.Weights = weights
 	}
 	maxLeaf := resolveMaxLeafValue(params.MaxLeafValue)
 	trees = make([]Tree, 0, params.Estimators)
@@ -2020,31 +1951,7 @@ func TrainEnsembleWithWeights(X []FeatureVector, Y []float64, W []float64, confi
 // The caller's dataset is never mutated.
 func TrainEnsembleColumnar(data ColumnarDataset, config EnsembleConfig) *Model {
 	validateEnsembleConfig(config)
-
-	n := data.NumSamples
-	if len(data.Targets) != n {
-		panic(fmt.Sprintf("treeboost: length mismatch: len(Targets)=%d != NumSamples=%d", len(data.Targets), n))
-	}
-	if len(data.Weights) > 0 && len(data.Weights) != n {
-		panic(fmt.Sprintf("treeboost: length mismatch: len(Weights)=%d != NumSamples=%d", len(data.Weights), n))
-	}
-	if n > 0 && len(data.Features) != n*data.NumFeatures {
-		panic(fmt.Sprintf("treeboost: length mismatch: len(Features)=%d != NumSamples*NumFeatures=%d", len(data.Features), n*data.NumFeatures))
-	}
-	if len(data.Weights) == 0 && n > 0 {
-		data.Weights = make([]float64, n)
-		for i := range data.Weights {
-			data.Weights[i] = 1.0
-		}
-	}
-	if len(data.Binned.Bins) == 0 {
-		if n > 0 {
-			data.Binned = QuantizeDataset(data, 256)
-		}
-	} else if data.Binned.NumSamples != n || data.Binned.NumFeatures != data.NumFeatures || len(data.Binned.Bins) != n*data.NumFeatures {
-		panic(fmt.Sprintf("treeboost: pre-binned dataset shape (%d samples x %d features) does not match columnar dataset (%d x %d)",
-			data.Binned.NumSamples, data.Binned.NumFeatures, n, data.NumFeatures))
-	}
+	data = prepareColumnarDataset(data, true)
 
 	if config.LossFunction == LossPinball {
 		if config.CatBoost.LossFunction == "" {

@@ -102,7 +102,7 @@ func TestSymmetricLevelHistogram_MatchesBruteForcePerNode(t *testing.T) {
 
 	for _, lambda := range []float64{0.0, 3.0, 50.0} {
 		for f := 0; f < data.NumFeatures; f++ {
-			got := evaluateSymmetricFeatureSplits(data, f, 1, 3, ws.Ranges, ws.SampleIdxs, lambda, ws)
+			got := evaluateSymmetricFeatureSplitsBinned(data, f, 1, 3, ws.Ranges, ws.SampleIdxs, lambda, &ws.splitScratch)
 			wantB, wantScore := bruteForceLevelSplit(data, f, 1, 3, ws.Ranges, ws.SampleIdxs, lambda)
 			if wantB < 0 {
 				if got.feature != -1 {
@@ -130,7 +130,7 @@ func TestSymmetricLevelHistogram_DoesNotAllocate(t *testing.T) {
 	ranges := []nodeRange{{start: 0, end: data.NumSamples}}
 
 	allocs := testing.AllocsPerRun(20, func() {
-		evaluateSymmetricFeatureSplits(data, 0, 0, 1, ranges, ws.SampleIdxs, 1.0, ws)
+		evaluateSymmetricFeatureSplitsBinned(data, 0, 0, 1, ranges, ws.SampleIdxs, 1.0, &ws.splitScratch)
 	})
 	if allocs != 0 {
 		t.Fatalf("binned symmetric split evaluation allocated %v times per run, want 0", allocs)
@@ -333,4 +333,35 @@ func TestTrainQuantileEnsembleColumnar_SharedDatasetConcurrent(t *testing.T) {
 			t.Fatalf("quantile %v: shared-dataset columnar model differs from legacy entry point", q)
 		}
 	}
+}
+
+func BenchmarkIntraTreeParallelSplit_5000(b *testing.B) {
+	X, Y, W := phaseAData(5000, 16, 42)
+	data := ToColumnar(X, Y, W)
+
+	b.Run("Symmetric", func(b *testing.B) {
+		ws := acquireWorkspace(data.NumSamples, data.NumFeatures)
+		defer releaseWorkspace(ws)
+		b.ResetTimer()
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			nodes := trainSymmetricTreeColumnar(ws, data, 4, 1.0, DefaultMaxLeafValue, "", 0.0, nil)
+			if len(nodes) == 0 {
+				b.Fatal("empty symmetric tree")
+			}
+		}
+	})
+
+	b.Run("Leafwise", func(b *testing.B) {
+		ws := acquireWorkspace(data.NumSamples, data.NumFeatures)
+		defer releaseWorkspace(ws)
+		b.ResetTimer()
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			nodes := trainLeafwiseTreeColumnar(ws, data, 5, 16, 20, 1.0, DefaultMaxLeafValue, "", 0.0, nil)
+			if len(nodes) == 0 {
+				b.Fatal("empty leafwise tree")
+			}
+		}
+	})
 }

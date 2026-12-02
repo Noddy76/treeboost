@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"unsafe"
@@ -724,9 +726,10 @@ func TestEnsemble_EarlyStopping(t *testing.T) {
 }
 
 func TestEnsemble_IntraTreeParallelism(t *testing.T) {
-	// Construct dataset with >= 16 features to engage intra-tree parallel worker pool
+	// Construct dataset with N >= minSamplesForIntraTreeParallel (4096) and >= 8 features
+	// to genuinely engage the intra-tree parallel worker fan-out.
 	rng := rand.New(rand.NewSource(123))
-	const nSamples = 120
+	const nSamples = 4200
 	const nFeatures = 18
 
 	X := make([]FeatureVector, nSamples)
@@ -734,34 +737,34 @@ func TestEnsemble_IntraTreeParallelism(t *testing.T) {
 	for i := 0; i < nSamples; i++ {
 		vals := make([]float64, nFeatures)
 		for f := 0; f < nFeatures; f++ {
-			vals[f] = float64(i*f)*0.1 + rng.Float64()
+			vals[f] = float64((i*f)%97)*0.1 + rng.Float64()
 		}
 		X[i] = FeatureVector{Values: vals}
 		Y[i] = vals[0] + vals[10]*0.5
 	}
 
 	cbParams := CatBoostParams{
-		Depth:        4,
-		Iterations:   5,
+		Depth:        3,
+		Iterations:   3,
 		LearningRate: 0.1,
 		L2LeafReg:    1.0,
 	}
 	trees, _ := TrainSymmetricGBDT(X, Y, nil, cbParams)
-	if len(trees) != 5 {
-		t.Fatalf("expected 5 trees, got %d", len(trees))
+	if len(trees) != 3 {
+		t.Fatalf("expected 3 trees, got %d", len(trees))
 	}
 
 	lgbParams := LightGBMParams{
-		MaxDepth:        4,
-		MaxLeaves:       15,
-		MinChildSamples: 5,
-		Estimators:      5,
+		MaxDepth:        3,
+		MaxLeaves:       10,
+		MinChildSamples: 20,
+		Estimators:      3,
 		LearningRate:    0.1,
 		L2LeafReg:       1.0,
 	}
 	lgbTrees, _ := TrainLeafwiseGBDT(X, Y, nil, lgbParams)
-	if len(lgbTrees) != 5 {
-		t.Fatalf("expected 5 leafwise trees, got %d", len(lgbTrees))
+	if len(lgbTrees) != 3 {
+		t.Fatalf("expected 3 leafwise trees, got %d", len(lgbTrees))
 	}
 }
 
@@ -1667,5 +1670,490 @@ func TestTrainEnsembleColumnar_WeightNormalizationAndValidation(t *testing.T) {
 	cbW, lgbW, etW = normalizeEnsembleWeights(1.0/3.0, 1.0/3.0, 1.0/3.0, 0, 0, 0)
 	if cbW != 0.5 || lgbW != 0.5 || etW != 0.0 {
 		t.Fatalf("all-disabled default weights normalized to (%v, %v, %v), want (0.5, 0.5, 0)", cbW, lgbW, etW)
+	}
+}
+
+func TestColumnarEntryPoints_UnbinnedParityAndImmutability(t *testing.T) {
+	rng := rand.New(rand.NewSource(31))
+	const n = 200
+	const nFeatures = 4
+	X := make([]FeatureVector, n)
+	Y := make([]float64, n)
+	W := make([]float64, n)
+	for i := 0; i < n; i++ {
+		vals := make([]float64, nFeatures)
+		for f := 0; f < nFeatures; f++ {
+			vals[f] = rng.NormFloat64() * 3.0
+		}
+		X[i] = FeatureVector{Values: vals}
+		Y[i] = 2.5*vals[0] - 1.2*vals[1] + 0.5*vals[2]*vals[3]
+		W[i] = 0.5 + rng.Float64()
+	}
+
+	prebinned := ToColumnar(X, Y, W)
+	unbinned := prebinned
+	unbinned.Binned = BinnedDataset{}
+
+	cbParams := CatBoostParams{
+		Depth:        4,
+		Iterations:   6,
+		LearningRate: 0.1,
+		L2LeafReg:    3.0,
+	}
+	wantCB, wantCBBase := TrainSymmetricGBDTColumnar(prebinned, cbParams)
+	gotCB, gotCBBase := TrainSymmetricGBDTColumnar(unbinned, cbParams)
+	if gotCBBase != wantCBBase || !reflect.DeepEqual(gotCB, wantCB) {
+		t.Fatalf("TrainSymmetricGBDTColumnar unbinned diverged from pre-binned (L2LeafReg=3.0)")
+	}
+	if len(unbinned.Binned.Bins) != 0 {
+		t.Fatalf("TrainSymmetricGBDTColumnar mutated caller's ColumnarDataset.Binned")
+	}
+
+	lgbParams := LightGBMParams{
+		MaxDepth:        4,
+		MaxLeaves:       12,
+		MinChildSamples: 5,
+		Estimators:      6,
+		LearningRate:    0.1,
+		L2LeafReg:       3.0,
+	}
+	wantLGB, wantLGBBase := TrainLeafwiseGBDTColumnar(prebinned, lgbParams)
+	gotLGB, gotLGBBase := TrainLeafwiseGBDTColumnar(unbinned, lgbParams)
+	if gotLGBBase != wantLGBBase || !reflect.DeepEqual(gotLGB, wantLGB) {
+		t.Fatalf("TrainLeafwiseGBDTColumnar unbinned diverged from pre-binned (L2LeafReg=3.0)")
+	}
+	if len(unbinned.Binned.Bins) != 0 {
+		t.Fatalf("TrainLeafwiseGBDTColumnar mutated caller's ColumnarDataset.Binned")
+	}
+
+	// Verify caller's nil Weights stays nil across all 4 entry points
+	unbinnedNilW := unbinned
+	unbinnedNilW.Weights = nil
+	_, _ = TrainSymmetricGBDTColumnar(unbinnedNilW, cbParams)
+	_, _ = TrainLeafwiseGBDTColumnar(unbinnedNilW, lgbParams)
+	_ = TrainExtraTreesColumnar(unbinnedNilW, ExtraTreesParams{Estimators: 2, MinSamplesLeaf: 2, MaxFeatures: 1.0})
+	cfg := DefaultEnsembleConfig()
+	cfg.CatBoost.Iterations = 2
+	cfg.LightGBM.Estimators = 2
+	cfg.ExtraTrees.Estimators = 2
+	_ = TrainEnsembleColumnar(unbinnedNilW, cfg)
+	if unbinnedNilW.Weights != nil || len(unbinnedNilW.Binned.Bins) != 0 {
+		t.Fatalf("columnar entry point mutated caller struct (Weights=%v, len(Bins)=%d)", unbinnedNilW.Weights != nil, len(unbinnedNilW.Binned.Bins))
+	}
+}
+
+func TestColumnarEntryPoints_InvalidShapesPanic(t *testing.T) {
+	valid := ToColumnar(
+		[]FeatureVector{{Values: []float64{1.0, 2.0}}, {Values: []float64{3.0, 4.0}}},
+		[]float64{10.0, 20.0},
+		[]float64{1.0, 1.0},
+	)
+
+	malformed := []struct {
+		name string
+		data ColumnarDataset
+	}{
+		{"negative_NumSamples", ColumnarDataset{NumSamples: -1, NumFeatures: 2}},
+		{"negative_NumFeatures", ColumnarDataset{NumSamples: 2, NumFeatures: -1, Targets: []float64{1, 2}}},
+		{"int_overflow_dims", ColumnarDataset{NumSamples: math.MaxInt / 2, NumFeatures: 3}},
+		{"zero_samples_nonempty_targets", ColumnarDataset{NumSamples: 0, NumFeatures: 0, Targets: []float64{1.0}}},
+		{"zero_samples_nonempty_weights", ColumnarDataset{NumSamples: 0, NumFeatures: 0, Weights: []float64{1.0}}},
+		{"zero_samples_nonempty_features", ColumnarDataset{NumSamples: 0, NumFeatures: 1, Features: []float64{1.0}}},
+		{"short_features", ColumnarDataset{NumSamples: 2, NumFeatures: 2, Features: []float64{1, 2, 3}, Targets: []float64{1, 2}}},
+		{"short_targets", ColumnarDataset{NumSamples: 2, NumFeatures: 2, Features: []float64{1, 2, 3, 4}, Targets: []float64{1}}},
+		{"short_weights", ColumnarDataset{NumSamples: 2, NumFeatures: 2, Features: []float64{1, 2, 3, 4}, Targets: []float64{1, 2}, Weights: []float64{1}}},
+		{"partial_binned_bins_only", func() ColumnarDataset {
+			d := valid
+			d.Binned = BinnedDataset{NumSamples: 2, NumFeatures: 2, Bins: make([]uint8, 4), BinBoundaries: nil}
+			return d
+		}()},
+		{"partial_binned_boundaries_only", func() ColumnarDataset {
+			d := valid
+			d.Binned = BinnedDataset{NumSamples: 2, NumFeatures: 2, Bins: nil, BinBoundaries: [][]float64{{1, 3}, {2, 4}}}
+			return d
+		}()},
+		{"short_binned_boundaries", func() ColumnarDataset {
+			d := valid
+			d.Binned.BinBoundaries = valid.Binned.BinBoundaries[:1]
+			return d
+		}()},
+		{"short_binned_bincounts", func() ColumnarDataset {
+			d := valid
+			d.Binned.BinCounts = valid.Binned.BinCounts[:1]
+			return d
+		}()},
+		{"mismatched_binned_dims", func() ColumnarDataset {
+			d := valid
+			d.Binned.NumSamples = 99
+			return d
+		}()},
+	}
+
+	cbParams := CatBoostParams{Depth: 2, Iterations: 2, LearningRate: 0.1}
+	lgbParams := LightGBMParams{MaxDepth: 2, MaxLeaves: 4, MinChildSamples: 1, Estimators: 2, LearningRate: 0.1}
+	etParams := ExtraTreesParams{Estimators: 2, MinSamplesLeaf: 1, MaxFeatures: 1.0}
+	ensCfg := DefaultEnsembleConfig()
+	ensCfg.CatBoost.Iterations = 2
+	ensCfg.LightGBM.Estimators = 2
+	ensCfg.ExtraTrees.Estimators = 2
+
+	for _, tc := range malformed {
+		assertPanics(t, "Symmetric/"+tc.name, func() {
+			TrainSymmetricGBDTColumnar(tc.data, cbParams)
+		})
+		assertPanics(t, "Leafwise/"+tc.name, func() {
+			TrainLeafwiseGBDTColumnar(tc.data, lgbParams)
+		})
+		assertPanics(t, "ExtraTrees/"+tc.name, func() {
+			TrainExtraTreesColumnar(tc.data, etParams)
+		})
+		assertPanics(t, "Ensemble/"+tc.name, func() {
+			TrainEnsembleColumnar(tc.data, ensCfg)
+		})
+	}
+}
+
+func TestExtraTrees_NaNAndInfAtFirstSample(t *testing.T) {
+	// 1. All-NaN decoy column (feature 0) + informative feature 1 whose first 3 samples are NaN, +Inf, -Inf.
+	// With MaxFeatures=0.5 (featuresToTry=1), the all-NaN column must not waste featuresChecked, and
+	// NaN/±Inf at index 0 must not blind minF/maxF.
+	const n = 100
+	features := make([]float64, 2*n)
+	targets := make([]float64, n)
+	weights := make([]float64, n)
+	for i := 0; i < n; i++ {
+		features[i] = math.NaN() // feature 0: all-NaN decoy
+		weights[i] = 1.0
+		switch i {
+		case 0:
+			features[n+i] = math.NaN()
+			targets[i] = 50.0
+		case 1:
+			features[n+i] = math.Inf(1)
+			targets[i] = 50.0
+		case 2:
+			features[n+i] = math.Inf(-1)
+			targets[i] = -50.0
+		default:
+			x := float64(i - 3) // 0..96
+			features[n+i] = x
+			targets[i] = 10.0 * x
+		}
+	}
+	data := ColumnarDataset{
+		NumSamples:  n,
+		NumFeatures: 2,
+		Features:    features,
+		Targets:     targets,
+		Weights:     weights,
+	}
+
+	trees := TrainExtraTreesColumnar(data, ExtraTreesParams{
+		Estimators:     40,
+		MinSamplesLeaf: 2,
+		MaxFeatures:    0.5,
+	})
+	if len(trees) != 40 {
+		t.Fatalf("expected 40 trees, got %d", len(trees))
+	}
+
+	splitCount := 0
+	for _, tr := range trees {
+		if len(tr.Nodes) > 1 && tr.Nodes[0].SplitFeature == 1 {
+			splitCount++
+		}
+	}
+	if splitCount != 40 {
+		t.Fatalf("expected all 40 ExtraTrees to split on feature 1 (all-NaN feature 0 must not consume featuresChecked and sample 0 NaN/Inf must not blind feature 1), got %d", splitCount)
+	}
+
+	var sseAll, sseInterior float64
+	interiorCount := 0
+	for i := 3; i < n; i++ {
+		var pred float64
+		for _, tr := range trees {
+			pred += EvaluateTreeColumnar(tr.Nodes, data, i)
+		}
+		pred /= float64(len(trees))
+		if math.IsNaN(pred) || math.IsInf(pred, 0) {
+			t.Fatalf("non-finite ExtraTrees prediction at sample %d: %v", i, pred)
+		}
+		diff := targets[i] - pred
+		sseAll += diff * diff
+		if i >= 10 && i <= 85 {
+			sseInterior += diff * diff
+			interiorCount++
+		}
+	}
+	mseAll := sseAll / float64(n-3)
+	mseInterior := sseInterior / float64(interiorCount)
+	// Raw target variance is ~78,400; interior finite samples avoid boundary leaves shared with NaN/±Inf.
+	if mseInterior > 200.0 || mseAll > 5000.0 {
+		t.Fatalf("ExtraTrees MSE too high (interior=%v, all=%v; feature 1 was blinded by NaN/Inf)", mseInterior, mseAll)
+	}
+
+	// 2. Extreme opposite-sign finite range [-1e308, +1e308] where maxF - minF overflows to +Inf
+	const nExt = 40
+	extFeat := make([]float64, nExt)
+	extY := make([]float64, nExt)
+	extW := make([]float64, nExt)
+	for i := 0; i < nExt; i++ {
+		extW[i] = 1.0
+		if i < nExt/2 {
+			extFeat[i] = -1e308
+			extY[i] = -100.0
+		} else {
+			extFeat[i] = 1e308
+			extY[i] = 100.0
+		}
+	}
+	extData := ColumnarDataset{
+		NumSamples:  nExt,
+		NumFeatures: 1,
+		Features:    extFeat,
+		Targets:     extY,
+		Weights:     extW,
+	}
+	extTrees := TrainExtraTreesColumnar(extData, ExtraTreesParams{
+		Estimators:     20,
+		MinSamplesLeaf: 2,
+		MaxFeatures:    1.0,
+	})
+	var predLow, predHigh float64
+	for _, tr := range extTrees {
+		predLow += EvaluateTreeColumnar(tr.Nodes, extData, 0)
+		predHigh += EvaluateTreeColumnar(tr.Nodes, extData, nExt-1)
+	}
+	predLow /= float64(len(extTrees))
+	predHigh /= float64(len(extTrees))
+	if math.Abs(predLow-(-100.0)) > 1e-6 || math.Abs(predHigh-100.0) > 1e-6 {
+		t.Fatalf("ExtraTrees [-1e308, +1e308] split failed: predLow=%v (want -100), predHigh=%v (want 100)", predLow, predHigh)
+	}
+}
+
+func TestSplitScratch_L1CacheFootprint(t *testing.T) {
+	if sz := unsafe.Sizeof(splitScratch{}); sz > 16384 {
+		t.Fatalf("splitScratch size = %d bytes, want <= 16384 bytes (fits inside 32 KB L1d cache)", sz)
+	}
+	// Ensure splitScratch contains zero slice fields (no O(N) buffers in parallel worker pool).
+	typ := reflect.TypeOf(splitScratch{})
+	for i := 0; i < typ.NumField(); i++ {
+		if typ.Field(i).Type.Kind() == reflect.Slice {
+			t.Fatalf("splitScratch field %s is a slice; worker pool must hold fixed-size O(1) buffers only", typ.Field(i).Name)
+		}
+	}
+}
+
+func TestEnsemble_IntraTreeParallelParity(t *testing.T) {
+	// NOTE: Mutates runtime.GOMAXPROCS — must NOT call t.Parallel().
+	prev := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prev)
+
+	rng := rand.New(rand.NewSource(2026))
+	const nSamples = 4200
+	const nFeatures = 16
+	X := make([]FeatureVector, nSamples)
+	Y := make([]float64, nSamples)
+	W := make([]float64, nSamples)
+	for i := 0; i < nSamples; i++ {
+		vals := make([]float64, nFeatures)
+		for f := 0; f < nFeatures; f++ {
+			vals[f] = rng.NormFloat64()
+		}
+		// Duplicate tied features to stress deterministic ascending tie-breaking across GOMAXPROCS.
+		vals[8] = vals[0]
+		vals[9] = vals[1]
+		X[i] = FeatureVector{Values: vals}
+		Y[i] = 3.0*vals[0] - 2.0*vals[1] + 1.5*vals[2]*vals[3] + 0.25*rng.NormFloat64()
+		W[i] = 0.5 + rng.Float64()
+	}
+	data := ToColumnar(X, Y, W)
+
+	for _, loss := range []struct {
+		name string
+		fn   string
+		q    float64
+	}{
+		{"MSE", LossMSE, 0.0},
+		{"Pinball_0.5", LossPinball, 0.5},
+	} {
+		cbParams := CatBoostParams{
+			Depth:           3,
+			Iterations:      3,
+			LearningRate:    0.1,
+			L2LeafReg:       1.0,
+			LossFunction:    loss.fn,
+			Quantile:        loss.q,
+			ColsampleByTree: 0.8,
+			ColsampleByNode: 0.8,
+		}
+		lgbParams := LightGBMParams{
+			MaxDepth:        4,
+			MaxLeaves:       15,
+			MinChildSamples: 20,
+			Estimators:      3,
+			LearningRate:    0.1,
+			L2LeafReg:       1.0,
+			LossFunction:    loss.fn,
+			Quantile:        loss.q,
+			ColsampleByTree: 0.8,
+			ColsampleByNode: 0.8,
+		}
+
+		runtime.GOMAXPROCS(1)
+		seqCB, seqCBBase := TrainSymmetricGBDTColumnar(data, cbParams)
+		seqLGB, seqLGBBase := TrainLeafwiseGBDTColumnar(data, lgbParams)
+
+		for _, procs := range []int{2, 4, 8} {
+			runtime.GOMAXPROCS(procs)
+			parCB, parCBBase := TrainSymmetricGBDTColumnar(data, cbParams)
+			if parCBBase != seqCBBase || !reflect.DeepEqual(seqCB, parCB) {
+				t.Fatalf("Symmetric %s GOMAXPROCS=%d diverged from GOMAXPROCS=1", loss.name, procs)
+			}
+			parLGB, parLGBBase := TrainLeafwiseGBDTColumnar(data, lgbParams)
+			if parLGBBase != seqLGBBase || !reflect.DeepEqual(seqLGB, parLGB) {
+				t.Fatalf("Leafwise %s GOMAXPROCS=%d diverged from GOMAXPROCS=1", loss.name, procs)
+			}
+		}
+	}
+
+	// Stress edge worker partitioning:
+	// 1) numFeatures=8 with GOMAXPROCS=32 (numWorkers clamped to numFeatures)
+	// 2) numFeatures=9 with GOMAXPROCS=8 (activeWorkers=5 < concurrency=8, partial last chunk fEnd > numFeatures)
+	ws := acquireWorkspace(nSamples, nFeatures)
+	defer releaseWorkspace(ws)
+	ws.Ranges = append(ws.Ranges[:0], nodeRange{start: 0, end: nSamples})
+	ctx := symmetricSplitCtx{
+		data:       data,
+		levelStart: 0,
+		levelEnd:   1,
+		ranges:     ws.Ranges,
+		sampleIdxs: ws.SampleIdxs,
+		lambda:     1.0,
+	}
+	initRes := splitCandidateResult{feature: -1, val: 0.0, score: math.MaxFloat64}
+
+	for _, tc := range []struct {
+		name  string
+		feats []int
+		procs int
+	}{
+		{"F8_P32_clamped", []int{0, 1, 2, 3, 4, 5, 6, 7}, 32},
+		{"F9_P8_partial_chunk", []int{0, 1, 2, 3, 4, 5, 6, 7, 8}, 8},
+		{"F9_P8_ties_duplicated", []int{8, 0, 9, 1, 2, 3, 4, 5, 6}, 8},
+	} {
+		runtime.GOMAXPROCS(1)
+		seq := evaluateFeaturesParallel(nSamples, tc.feats, &ws.splitScratch, ctx, initRes, evalSymmetricFeature, isBetterSymmetricSplit)
+		runtime.GOMAXPROCS(tc.procs)
+		par := evaluateFeaturesParallel(nSamples, tc.feats, &ws.splitScratch, ctx, initRes, evalSymmetricFeature, isBetterSymmetricSplit)
+		if par != seq {
+			t.Fatalf("%s: parallel result %+v != sequential %+v", tc.name, par, seq)
+		}
+	}
+}
+
+func TestEvaluateFeaturesParallel_SequentialZeroAlloc(t *testing.T) {
+	// NOTE: Uses testing.AllocsPerRun — must NOT call t.Parallel().
+	X, Y, W := phaseAData(500, 16, 17)
+	data := ToColumnar(X, Y, W)
+	ws := acquireWorkspace(data.NumSamples, data.NumFeatures)
+	defer releaseWorkspace(ws)
+
+	evalFeatures := make([]int, data.NumFeatures)
+	for i := range evalFeatures {
+		evalFeatures[i] = i
+	}
+	ranges := []nodeRange{{start: 0, end: data.NumSamples}}
+
+	symCtx := symmetricSplitCtx{
+		data:       data,
+		levelStart: 0,
+		levelEnd:   1,
+		ranges:     ranges,
+		sampleIdxs: ws.SampleIdxs,
+		lambda:     1.0,
+	}
+	symInit := splitCandidateResult{feature: -1, val: 0.0, score: math.MaxFloat64}
+	symAllocs := testing.AllocsPerRun(20, func() {
+		res := evaluateFeaturesParallel(data.NumSamples, evalFeatures, &ws.splitScratch, symCtx, symInit, evalSymmetricFeature, isBetterSymmetricSplit)
+		if res.feature == -1 {
+			t.Fatal("expected split")
+		}
+	})
+	if symAllocs != 0 {
+		t.Fatalf("evaluateFeaturesParallel (symmetric sequential) allocated %v allocs/op, want 0", symAllocs)
+	}
+
+	var sumW, sumWY float64
+	for i := 0; i < data.NumSamples; i++ {
+		sumW += data.Weights[i]
+		sumWY += data.Weights[i] * data.Targets[i]
+	}
+	buildNodes := []lgbBuildNode{{
+		nodeID: 0, depth: 0, start: 0, end: data.NumSamples,
+		splitFeature: -1, leftChild: -1, rightChild: -1, sumW: sumW, sumWY: sumWY,
+	}}
+	activeLeaves := []int{0}
+	lgbCtx := leafwiseSplitCtx{
+		data:            data,
+		activeLeaves:    activeLeaves,
+		buildNodes:      buildNodes,
+		sampleIdxs:      ws.SampleIdxs,
+		maxDepth:        4,
+		minChildSamples: 5,
+		lambda:          1.0,
+	}
+	lgbInit := leafwiseSplitCandidateResult{gain: -1.0, activeIdx: -1, feature: -1}
+	lgbAllocs := testing.AllocsPerRun(20, func() {
+		res := evaluateFeaturesParallel(data.NumSamples, evalFeatures, &ws.splitScratch, lgbCtx, lgbInit, evalLeafwiseFeature, isBetterLeafwiseSplit)
+		if res.activeIdx == -1 {
+			t.Fatal("expected split")
+		}
+	})
+	if lgbAllocs != 0 {
+		t.Fatalf("evaluateFeaturesParallel (leafwise sequential) allocated %v allocs/op, want 0", lgbAllocs)
+	}
+}
+
+func TestLeafwiseHistogram_DoesNotAllocate(t *testing.T) {
+	// NOTE: Uses testing.AllocsPerRun — must NOT call t.Parallel().
+	X, Y, W := phaseAData(500, 4, 19)
+	data := ToColumnar(X, Y, W)
+	ws := acquireWorkspace(data.NumSamples, data.NumFeatures)
+	defer releaseWorkspace(ws)
+
+	var sumW, sumWY float64
+	for i := 0; i < data.NumSamples; i++ {
+		sumW += data.Weights[i]
+		sumWY += data.Weights[i] * data.Targets[i]
+	}
+	buildNodes := []lgbBuildNode{{
+		nodeID: 0, depth: 0, start: 0, end: data.NumSamples,
+		splitFeature: -1, leftChild: -1, rightChild: -1, sumW: sumW, sumWY: sumWY,
+	}}
+	activeLeaves := []int{0}
+
+	allocs := testing.AllocsPerRun(20, func() {
+		res := evaluateLeafwiseFeatureSplits(data, 0, activeLeaves, buildNodes, ws.SampleIdxs, 4, 5, 1.0, &ws.splitScratch)
+		if res.activeIdx == -1 {
+			t.Fatal("expected split")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("evaluateLeafwiseFeatureSplits allocated %v allocs/op, want 0", allocs)
+	}
+
+	// Verify defensive empty-bins guard in both binned splitters
+	unbinned := data
+	unbinned.Binned = BinnedDataset{}
+	if res := evaluateLeafwiseFeatureSplits(unbinned, 0, activeLeaves, buildNodes, ws.SampleIdxs, 4, 5, 1.0, &ws.splitScratch); res.activeIdx != -1 {
+		t.Fatalf("expected sentinel on empty bins in evaluateLeafwiseFeatureSplits, got %+v", res)
+	}
+	ranges := []nodeRange{{start: 0, end: data.NumSamples}}
+	if res := evaluateSymmetricFeatureSplitsBinned(unbinned, 0, 0, 1, ranges, ws.SampleIdxs, 1.0, &ws.splitScratch); res.feature != -1 {
+		t.Fatalf("expected sentinel on empty bins in evaluateSymmetricFeatureSplitsBinned, got %+v", res)
+	}
+	if err := validateColumnarDatasetErr(unbinned, true); err == nil {
+		t.Fatalf("validateColumnarDatasetErr(unbinned, validateBinned=true) = nil, want error")
 	}
 }
