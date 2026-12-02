@@ -23,6 +23,7 @@ Before creating a tag, ensure all the following pass with zero errors or warning
    ```bash
    gofmt -s -w .
    go vet ./...
+   (cd cmd/gen_simd && go mod verify && go vet ./...)
    ```
 3. **Full Race-Detector Test Suite:**
    ```bash
@@ -32,7 +33,7 @@ Before creating a tag, ensure all the following pass with zero errors or warning
    ```bash
    make fuzz FUZZTIME=5s
    ```
-   All 13 fuzz targets must execute cleanly without crashes, memory leaks, or panics.
+   All 16 fuzz targets must execute cleanly without crashes, memory leaks, or panics.
 5. **Downstream Client Non-Regression Verification:**
    Run tests in local sibling repositories that consume `treeboost`:
    ```bash
@@ -88,7 +89,7 @@ gh run watch <RUN_ID>
 - **Pure-Go, Zero-CGO (`CGO_ENABLED=0`):**
   `treeboost` must build and test cleanly with `CGO_ENABLED=0`. Hardware acceleration uses native Go assembly (`weighted_sum_amd64.s`) with automatic runtime CPU feature detection (`simd_amd64.go`) and scalar fallbacks (`simd_other.go`).
 - **Zero-Allocation Inner Boosting Loops:**
-  Split finding and leaf refitting within GBDT boosting iterations must never allocate on the heap. Always reuse slice buffers in `TrainWorkspace` (`SampleIdxs`, `PermBuf`, `SplitBuf`, `Ranges`, `Hist`, `QuantileScratch`) acquired via `acquireWorkspace` and released via `releaseWorkspace`.
+  Split finding and leaf refitting within GBDT boosting iterations (`workspace.go`, `gbdt.go`, `symmetric.go`, `leafwise.go`, `extratrees.go`, `ensemble.go`) must never allocate on the heap. Always reuse slice buffers in `TrainWorkspace` (`SampleIdxs`, `PermBuf`, `Ranges`, `QuantileScratch`, `TreeFeatureIdxs`, `NodeFeatureIdxs`, and embedded `splitScratch`: `Hist`, `LevelScore`, `LevelHasSplit`) acquired via `acquireWorkspace`/`releaseWorkspace`, and borrow L1-resident per-worker `splitScratch` structs from `splitScratchPool` (`acquireSplitScratch`/`releaseSplitScratch`) for intra-tree parallel feature sweeps.
 - **Fail-Fast Parameter Validation & Zero Tolerance for Fabricated Data:**
   Never inject fake, synthetic, or made-up default numbers when callers provide invalid, non-finite, or out-of-bounds parameters. Non-sensical inputs (e.g., negative regularization, out-of-bounds quantiles $\tau \notin (0, 1)$, NaN/Inf values, slice length mismatches) must fail fast with immediate, descriptive panics or errors.
 - **Leaf Value Bounding:**
