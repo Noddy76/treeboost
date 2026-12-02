@@ -1199,3 +1199,157 @@ func FuzzModelDeserializationAndEvaluation(f *testing.F) {
 		}
 	})
 }
+
+func TestP2_1_AtomicSaveModelValidateAndPredictBatch(t *testing.T) {
+	countTmpFiles := func(dir string) int {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatalf("ReadDir(%s): %v", dir, err)
+		}
+		n := 0
+		for _, e := range entries {
+			if filepath.Ext(e.Name()) == ".tmp" {
+				n++
+			}
+		}
+		return n
+	}
+
+	dir := t.TempDir()
+	target := filepath.Join(dir, "model.json")
+
+	// 1. Nil model and empty path must fail cleanly.
+	var nilModel *Model
+	if err := nilModel.SaveModel(target); err == nil {
+		t.Fatal("expected error saving nil model")
+	}
+	validStub := &Model{BaseValue: 12.5, LearningRate: 0.0} // optigrid contract: LR == 0.0 & empty Trees allowed
+	if err := validStub.Validate(); err != nil {
+		t.Fatalf("expected LR=0.0 empty-Trees stub model to validate, got %v", err)
+	}
+	if err := validStub.SaveModel(""); err == nil {
+		t.Fatal("expected error saving to empty path")
+	}
+	if err := validStub.SaveModel("   "); err == nil {
+		t.Fatal("expected error saving to whitespace-only path")
+	}
+
+	// 2. Atomic save + overwrite with zero leftover .tmp files.
+	if err := validStub.SaveModel(target); err != nil {
+		t.Fatalf("initial SaveModel failed: %v", err)
+	}
+	if got := countTmpFiles(dir); got != 0 {
+		t.Fatalf("expected 0 leftover .tmp files after save, got %d", got)
+	}
+
+	updated := &Model{
+		BaseValue:    42.0,
+		LearningRate: 0.1,
+		LossFunction: LossMSE,
+		P10Offsets:   []float64{-2.0},
+		P90Offsets:   []float64{3.0},
+		Trees: []Tree{{Nodes: []Node{
+			{NodeID: 0, SplitFeature: 0, SplitValue: 1.5, LeftChild: 1, RightChild: 2},
+			{NodeID: 1, SplitFeature: -1, LeafValue: -1.0},
+			{NodeID: 2, SplitFeature: -1, LeafValue: 2.0},
+		}}},
+	}
+	if err := updated.SaveModel(target); err != nil {
+		t.Fatalf("overwrite SaveModel failed: %v", err)
+	}
+	if got := countTmpFiles(dir); got != 0 {
+		t.Fatalf("expected 0 leftover .tmp files after overwrite, got %d", got)
+	}
+	loaded, err := LoadModel(target)
+	if err != nil {
+		t.Fatalf("LoadModel after atomic overwrite failed: %v", err)
+	}
+	if loaded.BaseValue != 42.0 {
+		t.Fatalf("loaded BaseValue = %v, want 42.0", loaded.BaseValue)
+	}
+
+	// 3. Invalid model save must fail before disk I/O and NOT clobber existing target.
+	invalidModel := &Model{BaseValue: math.NaN(), LearningRate: 1.0}
+	if err := invalidModel.SaveModel(target); err == nil {
+		t.Fatal("expected error saving invalid model")
+	}
+	if got := countTmpFiles(dir); got != 0 {
+		t.Fatalf("expected 0 leftover .tmp files after failed invalid save, got %d", got)
+	}
+	stillValid, err := LoadModel(target)
+	if err != nil || stillValid.BaseValue != 42.0 {
+		t.Fatalf("existing model file was clobbered by invalid SaveModel: err=%v base=%v", err, stillValid)
+	}
+
+	// 4. Directory target fails on Rename and leaves 0 leftover .tmp files.
+	subDir := filepath.Join(dir, "existing_dir")
+	if err := os.Mkdir(subDir, 0755); err != nil {
+		t.Fatalf("Mkdir failed: %v", err)
+	}
+	if err := updated.SaveModel(subDir); err == nil {
+		t.Fatal("expected error saving model over an existing directory")
+	}
+	if got := countTmpFiles(dir); got != 0 {
+		t.Fatalf("expected 0 leftover .tmp files after directory target failure, got %d", got)
+	}
+
+	// 5. Tightened Model.Validate checks.
+	invalidModels := []struct {
+		name string
+		m    *Model
+	}{
+		{"negative LR", &Model{BaseValue: 1.0, LearningRate: -0.1}},
+		{"unknown LossFunction", &Model{BaseValue: 1.0, LearningRate: 0.1, LossFunction: "huber"}},
+		{"NaN P10Offsets", &Model{BaseValue: 1.0, LearningRate: 0.1, P10Offsets: []float64{-1.0, math.NaN()}}},
+		{"Inf P90Offsets", &Model{BaseValue: 1.0, LearningRate: 0.1, P90Offsets: []float64{math.Inf(1)}}},
+		{"SplitFeature -2", &Model{
+			BaseValue:    1.0,
+			LearningRate: 0.1,
+			Trees: []Tree{{Nodes: []Node{
+				{NodeID: 0, SplitFeature: -2, SplitValue: 0.0, LeftChild: 1, RightChild: 2},
+				{NodeID: 1, SplitFeature: -1, LeafValue: 0.0},
+				{NodeID: 2, SplitFeature: -1, LeafValue: 0.0},
+			}}},
+		}},
+	}
+	for _, tc := range invalidModels {
+		if err := tc.m.Validate(); err == nil {
+			t.Errorf("Validate(%s) = nil, want error", tc.name)
+		}
+		if err := tc.m.SaveModel(filepath.Join(dir, "should_not_exist.json")); err == nil {
+			t.Errorf("SaveModel(%s) = nil, want error", tc.name)
+		}
+	}
+
+	// 6. PredictBatch divisibility panic vs preserved edge cases.
+	if got := updated.PredictBatch([]float64{1.0, 2.0}, 0); got != nil {
+		t.Fatalf("PredictBatch(nSamples=0) = %v, want nil", got)
+	}
+	if got := updated.PredictBatch([]float64{1.0, 2.0}, -2); got != nil {
+		t.Fatalf("PredictBatch(nSamples=-2) = %v, want nil", got)
+	}
+	if got := updated.PredictBatch(nil, 3); len(got) != 3 {
+		t.Fatalf("PredictBatch(nil, 3) len = %d, want 3", len(got))
+	}
+	if got := nilModel.PredictBatch([]float64{1.0, 2.0, 3.0}, 2); len(got) != 2 {
+		t.Fatalf("nil.PredictBatch(len=3, 2) len = %d, want 2", len(got))
+	}
+
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic for non-divisible PredictBatch feature buffer (len=5, nSamples=2)")
+			}
+		}()
+		_ = updated.PredictBatch([]float64{1, 2, 3, 4, 5}, 2)
+	}()
+
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("expected panic for short PredictBatch feature buffer (len=1, nSamples=2)")
+			}
+		}()
+		_ = updated.PredictBatch([]float64{1}, 2)
+	}()
+}

@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -201,10 +202,10 @@ func (m *Model) PredictBatch(features []float64, nSamples int) []float64 {
 	if m == nil || len(features) == 0 {
 		return make([]float64, nSamples)
 	}
-	nFeatures := len(features) / nSamples
-	if nFeatures == 0 {
-		return make([]float64, nSamples)
+	if len(features)%nSamples != 0 {
+		panic(fmt.Sprintf("treeboost: PredictBatch feature buffer length %d is not divisible by nSamples %d", len(features), nSamples))
 	}
+	nFeatures := len(features) / nSamples
 
 	lr := m.LearningRate
 	if lr == 0.0 {
@@ -624,7 +625,7 @@ func ScaleTreeLeaves(tree Tree, factor float64) Tree {
 	return Tree{Nodes: nodes}
 }
 
-// Validate checks model invariants: finite BaseValue, valid LearningRate, and structural integrity of all trees.
+// Validate checks model invariants: finite BaseValue, valid LearningRate, LossFunction, offsets, and structural integrity of all trees.
 func (m *Model) Validate() error {
 	if m == nil {
 		return errors.New("model is nil")
@@ -632,8 +633,11 @@ func (m *Model) Validate() error {
 	if math.IsNaN(m.BaseValue) || math.IsInf(m.BaseValue, 0) {
 		return errors.New("model BaseValue is non-finite")
 	}
-	if math.IsNaN(m.LearningRate) || math.IsInf(m.LearningRate, 0) {
-		return errors.New("model LearningRate is non-finite")
+	if math.IsNaN(m.LearningRate) || math.IsInf(m.LearningRate, 0) || m.LearningRate < 0.0 {
+		return fmt.Errorf("model LearningRate is invalid: %v", m.LearningRate)
+	}
+	if m.LossFunction != "" && m.LossFunction != LossMSE && m.LossFunction != LossPinball {
+		return fmt.Errorf("model LossFunction is unknown: %q", m.LossFunction)
 	}
 	if m.LossFunction == LossPinball {
 		if math.IsNaN(m.Quantile) || math.IsInf(m.Quantile, 0) || m.Quantile <= 0.0 || m.Quantile >= 1.0 {
@@ -641,6 +645,16 @@ func (m *Model) Validate() error {
 		}
 		if math.IsNaN(m.PinballLoss) || math.IsInf(m.PinballLoss, 0) || m.PinballLoss < 0.0 {
 			return fmt.Errorf("model PinballLoss is invalid: %v", m.PinballLoss)
+		}
+	}
+	for i, off := range m.P10Offsets {
+		if math.IsNaN(off) || math.IsInf(off, 0) {
+			return fmt.Errorf("model P10Offsets[%d] is non-finite: %v", i, off)
+		}
+	}
+	for i, off := range m.P90Offsets {
+		if math.IsNaN(off) || math.IsInf(off, 0) {
+			return fmt.Errorf("model P90Offsets[%d] is non-finite: %v", i, off)
 		}
 	}
 	for tIdx, tree := range m.Trees {
@@ -662,6 +676,9 @@ func (m *Model) Validate() error {
 			}
 			visited[idx] = true
 			node := tree.Nodes[idx]
+			if node.SplitFeature < -1 {
+				return fmt.Errorf("tree %d node %d has invalid SplitFeature %d", tIdx, idx, node.SplitFeature)
+			}
 			if node.SplitFeature == -1 {
 				if math.IsNaN(node.LeafValue) || math.IsInf(node.LeafValue, 0) {
 					return fmt.Errorf("tree %d leaf node %d has non-finite LeafValue: %v", tIdx, idx, node.LeafValue)
@@ -705,11 +722,54 @@ func LoadModel(path string) (*Model, error) {
 	return &m, nil
 }
 
-// SaveModel serializes and writes the GBDT model to a JSON file.
+// SaveModel validates, serializes, and atomically writes the GBDT model to a JSON file.
 func (m *Model) SaveModel(path string) error {
+	if m == nil {
+		return errors.New("model is nil")
+	}
+	if strings.TrimSpace(path) == "" {
+		return errors.New("model path is empty")
+	}
+	if err := m.Validate(); err != nil {
+		return fmt.Errorf("model validation failed: %w", err)
+	}
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0644)
+
+	tmpFile, err := os.CreateTemp(filepath.Dir(path), ".treeboost-model-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmpFile.Name()
+	closed := false
+	committed := false
+	defer func() {
+		if !closed {
+			_ = tmpFile.Close()
+		}
+		if !committed {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmpFile.Write(data); err != nil {
+		return err
+	}
+	if err := tmpFile.Chmod(0644); err != nil {
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		return err
+	}
+	closed = true
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
